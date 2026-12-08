@@ -1,0 +1,137 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidWeaponId(w) {
+      return w is string && w.size() >= 1 && w.size() <= 32 &&
+             w in ['pistol', 'dual_smg', 'shotgun', 'rail_rifle', 'blast_launcher'];
+    }
+
+    function isValidWeaponList(weapons) {
+      return weapons is list &&
+             weapons.size() >= 1 &&
+             weapons.size() <= 5 &&
+             weapons.hasOnly(['pistol', 'dual_smg', 'shotgun', 'rail_rifle', 'blast_launcher']) &&
+             weapons[0] is string;
+    }
+
+    function isValidWeaponLevelMap(m) {
+      return m is map &&
+             m.keys().hasOnly(['pistol', 'dual_smg', 'shotgun', 'rail_rifle', 'blast_launcher']) &&
+             (!('pistol' in m) || (m.pistol is int && m.pistol >= 1 && m.pistol <= 5)) &&
+             (!('dual_smg' in m) || (m.dual_smg is int && m.dual_smg >= 1 && m.dual_smg <= 5)) &&
+             (!('shotgun' in m) || (m.shotgun is int && m.shotgun >= 1 && m.shotgun <= 5)) &&
+             (!('rail_rifle' in m) || (m.rail_rifle is int && m.rail_rifle >= 1 && m.rail_rifle <= 5)) &&
+             (!('blast_launcher' in m) || (m.blast_launcher is int && m.blast_launcher >= 1 && m.blast_launcher <= 5));
+    }
+
+    function isValidStageStarsMap(m) {
+      return m is map &&
+             m.keys().hasOnly(['stage_1', 'stage_2', 'stage_3', 'stage_4', 'stage_5', 'stage_6']) &&
+             (!('stage_1' in m) || (m.stage_1 is int && m.stage_1 >= 1 && m.stage_1 <= 3)) &&
+             (!('stage_2' in m) || (m.stage_2 is int && m.stage_2 >= 1 && m.stage_2 <= 3)) &&
+             (!('stage_3' in m) || (m.stage_3 is int && m.stage_3 >= 1 && m.stage_3 <= 3)) &&
+             (!('stage_4' in m) || (m.stage_4 is int && m.stage_4 >= 1 && m.stage_4 <= 3)) &&
+             (!('stage_5' in m) || (m.stage_5 is int && m.stage_5 >= 1 && m.stage_5 <= 3)) &&
+             (!('stage_6' in m) || (m.stage_6 is int && m.stage_6 >= 1 && m.stage_6 <= 3));
+    }
+
+    function isValidPlayerProgress(data) {
+      return data.userId is string &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.coins is int && data.coins >= 0 && data.coins <= 10000000 &&
+             data.highestUnlockedStage is int && data.highestUnlockedStage >= 1 && data.highestUnlockedStage <= 6 &&
+             data.totalKills is int && data.totalKills >= 0 && data.totalKills <= 100000000 &&
+             data.killsWin95 is int && data.killsWin95 >= 0 && data.killsWin95 <= 100000000 &&
+             data.killsWinXp is int && data.killsWinXp >= 0 && data.killsWinXp <= 100000000 &&
+             data.killsWin7 is int && data.killsWin7 >= 0 && data.killsWin7 <= 100000000 &&
+             data.killsWin11 is int && data.killsWin11 >= 0 && data.killsWin11 <= 100000000 &&
+             data.killsStickman is int && data.killsStickman >= 0 && data.killsStickman <= 100000000 &&
+             data.killsBoss is int && data.killsBoss >= 0 && data.killsBoss <= 100000000 &&
+             isValidWeaponId(data.equippedWeaponId) &&
+             isValidWeaponList(data.unlockedWeapons) &&
+             data.equippedWeaponId in data.unlockedWeapons &&
+             isValidWeaponLevelMap(data.weaponDamageLevels) &&
+             isValidWeaponLevelMap(data.weaponFireRateLevels) &&
+             isValidWeaponLevelMap(data.weaponCapacityLevels) &&
+             isValidStageStarsMap(data.stageStars);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'coins', 'highestUnlockedStage', 'totalKills',
+                         'killsWin95', 'killsWinXp', 'killsWin7', 'killsWin11',
+                         'killsStickman', 'killsBoss', 'equippedWeaponId',
+                         'unlockedWeapons', 'weaponDamageLevels',
+                         'weaponFireRateLevels', 'weaponCapacityLevels',
+                         'stageStars', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'coins', 'highestUnlockedStage', 'totalKills',
+                         'killsWin95', 'killsWinXp', 'killsWin7', 'killsWin11',
+                         'killsStickman', 'killsBoss', 'equippedWeaponId',
+                         'unlockedWeapons', 'weaponDamageLevels',
+                         'weaponFireRateLevels', 'weaponCapacityLevels',
+                         'stageStars', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidPlayerProgress(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidPlayerProgress(incoming()) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       (
+                         // Action: Weapon shop purchase, upgrade, or equip
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'coins', 'equippedWeaponId', 'unlockedWeapons',
+                           'weaponDamageLevels', 'weaponFireRateLevels',
+                           'weaponCapacityLevels', 'updatedAt'
+                         ]) ||
+                         // Action: Stage completion / battle tally commit
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'coins', 'highestUnlockedStage', 'totalKills',
+                           'killsWin95', 'killsWinXp', 'killsWin7', 'killsWin11',
+                           'killsStickman', 'killsBoss', 'stageStars', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+  }
+}

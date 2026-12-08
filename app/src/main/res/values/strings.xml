@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Plaza Blitz</string>
+    <string name="tagline">Realistic Park &amp; Plaza Arcade Shooter</string>
+    <string name="sign_in_prompt">Sign in with Google to save your stage progress, weapon shop upgrades, and defeated enemy tallies.</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="play_as_guest">Play as Guest</string>
+    <string name="guest_mode_note">Guest mode saves progress locally on this device.</string>
+    <string name="sign_out">Sign Out</string>
+    <string name="deploy_stage">Deploy</string>
+    <string name="weapon_shop">Weapon Shop</string>
+    <string name="defeated_tally_label">DEFEATED</string>
+    <string name="stage_progress_label">STAGE KILLS</string>
+    <string name="defense_label">DEFENSE</string>
+    <string name="reload_label">RELOAD</string>
+    <string name="reloading_label">RELOADING…</string>
+    <string name="stage_clear_title">PLAZA SECURED!</string>
+    <string name="stage_failed_title">DEFENSE BREACHED</string>
+    <string name="paused_title">PAUSED</string>
+    <string name="next_stage">Next Stage</string>
+    <string name="retry_stage">Retry Stage</string>
+    <string name="back_to_hub">Command Hub</string>
+    <string name="resume_game">Resume</string>
+    <string name="unlock_weapon">Unlock</string>
+    <string name="equip_weapon">Equip</string>
+    <string name="equipped_weapon">Equipped</string>
+</resources>
