@@ -93,7 +93,7 @@ fun AuthScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
                 ) {
                     Text(
-                        text = "LANDSCAPE ARCADE SHOOTER",
+                        text = "OPEN-WORLD SANDBOX & CO-OP",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -107,7 +107,7 @@ fun AuthScreen(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Defend the realistic city park & plaza against rogue Windows 95, XP, 7, 11 BFDI fighters and stickman squads.",
+                    text = "Roam the unified city park & plaza solo or with friends online against Windows 95, XP, 7, 11 BFDI fighters and stickman squads.",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

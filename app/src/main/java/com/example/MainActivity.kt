@@ -43,12 +43,11 @@ import com.example.auth.AuthScreen
 import com.example.auth.signOutUser
 import com.example.data.CloudProgressSource
 import com.example.data.GuestProgressSource
+import com.example.data.MultiplayerRepository
 import com.example.data.PlayerProgressRepository
 import com.example.game.GameEngineViewModel
 import com.example.game.ProgressUiState
-import com.example.game.ScreenDestination
-import com.example.ui.ArenaScreen
-import com.example.ui.CommandHubScreen
+import com.example.ui.SandboxWorldScreen
 import com.example.ui.WeaponShopScreen
 import com.example.ui.theme.PlazaBlitzTheme
 import com.google.firebase.Firebase
@@ -60,7 +59,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Immersive landscape experience
         val insetsController = WindowCompat.getInsetsController(window, window.decorView)
         insetsController.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -99,12 +97,15 @@ fun AppRoot() {
     val user = currentUser
     when {
         sessionStarted && !isGuestMode && user != null -> {
+            val shortName = user.displayName?.trim()?.take(20)?.takeIf { it.isNotBlank() }
+                ?: user.email?.substringBefore("@")?.take(18)
+                ?: "Hero"
             key(user.uid) {
                 PlazaBlitzGameShell(
                     currentUserId = user.uid,
-                    userEmail = user.email,
+                    playerDisplayName = shortName,
                     isGuest = false,
-                    onExitGuestToSignIn = {
+                    onExitToSignIn = {
                         sessionStarted = false
                         isGuestMode = false
                     }
@@ -115,9 +116,9 @@ fun AppRoot() {
             key(GuestProgressSource.GUEST_USER_ID) {
                 PlazaBlitzGameShell(
                     currentUserId = GuestProgressSource.GUEST_USER_ID,
-                    userEmail = null,
+                    playerDisplayName = "Guest",
                     isGuest = true,
-                    onExitGuestToSignIn = {
+                    onExitToSignIn = {
                         sessionStarted = false
                         isGuestMode = false
                     }
@@ -150,9 +151,9 @@ fun AppRoot() {
 @Composable
 private fun PlazaBlitzGameShell(
     currentUserId: String,
-    userEmail: String?,
+    playerDisplayName: String,
     isGuest: Boolean,
-    onExitGuestToSignIn: () -> Unit
+    onExitToSignIn: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -165,24 +166,40 @@ private fun PlazaBlitzGameShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val progressSource = if (isGuest) {
-                    GuestProgressSource(app)
+                if (isGuest) {
+                    GameEngineViewModel(
+                        progressSource = GuestProgressSource(app),
+                        currentUserId = currentUserId,
+                        playerDisplayName = playerDisplayName,
+                        isGuest = true,
+                        multiplayerRepository = null
+                    )
                 } else {
                     val databaseId = app.getString(R.string.firestore_database_id)
                     val db = FirebaseFirestore.getInstance(databaseId)
-                    CloudProgressSource(PlayerProgressRepository(db), currentUserId)
+                    GameEngineViewModel(
+                        progressSource = CloudProgressSource(PlayerProgressRepository(db), currentUserId),
+                        currentUserId = currentUserId,
+                        playerDisplayName = playerDisplayName,
+                        isGuest = false,
+                        multiplayerRepository = MultiplayerRepository(db)
+                    )
                 }
-                GameEngineViewModel(
-                    progressSource = progressSource,
-                    currentUserId = currentUserId
-                )
             }
         }
     )
 
     val progressState by viewModel.progressState.collectAsStateWithLifecycle()
-    val screen by viewModel.screen.collectAsStateWithLifecycle()
-    val arenaState by viewModel.arenaState.collectAsStateWithLifecycle()
+    val worldState by viewModel.worldState.collectAsStateWithLifecycle()
+    val unflushedKills by viewModel.unflushedKills.collectAsStateWithLifecycle()
+    val unflushedCoins by viewModel.unflushedCoins.collectAsStateWithLifecycle()
+    val isShopOpen by viewModel.isShopOpen.collectAsStateWithLifecycle()
+    val isSpawnerOpen by viewModel.isSpawnerOpen.collectAsStateWithLifecycle()
+    val isMultiplayerOpen by viewModel.isMultiplayerOpen.collectAsStateWithLifecycle()
+    val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
+    val publicRooms by viewModel.publicRooms.collectAsStateWithLifecycle()
+    val multiplayerMessage by viewModel.multiplayerMessage.collectAsStateWithLifecycle()
+    val isMultiplayerBusy by viewModel.isMultiplayerBusy.collectAsStateWithLifecycle()
     val selectedShopWeapon by viewModel.selectedShopWeapon.collectAsStateWithLifecycle()
     val shopMessage by viewModel.shopMessage.collectAsStateWithLifecycle()
     val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
@@ -199,7 +216,7 @@ private fun PlazaBlitzGameShell(
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = "Syncing Armory & Stage Progress...",
+                        text = "Loading Open-World Sandbox...",
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -220,7 +237,7 @@ private fun PlazaBlitzGameShell(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Cloud Sync Error",
+                        text = "Sync Error",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -241,25 +258,52 @@ private fun PlazaBlitzGameShell(
 
         is ProgressUiState.Ready -> {
             val progress = state.progress
-            when (screen) {
-                ScreenDestination.HUB -> {
-                    CommandHubScreen(
-                        progress = progress,
-                        userEmail = userEmail,
-                        isGuest = isGuest,
-                        onStartStage = { stageNum -> viewModel.startStage(stageNum) },
-                        onOpenShop = { viewModel.openShop() },
-                        onSignOut = {
-                            if (isGuest) {
-                                onExitGuestToSignIn()
-                            } else {
-                                signOutUser(credentialManager = credentialManager, scope = scope)
-                            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                SandboxWorldScreen(
+                    worldState = worldState,
+                    progress = progress,
+                    unflushedKills = unflushedKills,
+                    unflushedCoins = unflushedCoins,
+                    isSpawnerOpen = isSpawnerOpen,
+                    isMultiplayerOpen = isMultiplayerOpen,
+                    activeRoom = activeRoom,
+                    publicRooms = publicRooms,
+                    multiplayerMessage = multiplayerMessage,
+                    isMultiplayerBusy = isMultiplayerBusy,
+                    currentUserId = currentUserId,
+                    isMuted = isMuted,
+                    isGuest = isGuest,
+                    onMoveInput = { dx, dy -> viewModel.setMoveInput(dx, dy) },
+                    onWorldTap = { wx, wy -> viewModel.onWorldTap(wx, wy) },
+                    onTriggerPrimaryAction = { viewModel.triggerPrimaryAction() },
+                    onTriggerDash = { viewModel.triggerDash() },
+                    onSwitchTool = { viewModel.switchEquippedTool(it) },
+                    onToggleSpawner = { viewModel.setSpawnerOpen(it) },
+                    onToggleMultiplayer = { viewModel.setMultiplayerOpen(it) },
+                    onCreateRoom = { isPublic -> viewModel.createMultiplayerRoom(isPublic) },
+                    onJoinRoom = { code -> viewModel.joinMultiplayerRoom(code) },
+                    onLeaveRoom = { viewModel.leaveMultiplayerRoom() },
+                    onOpenShop = { viewModel.setShopOpen(true) },
+                    onCycleAiMode = { viewModel.cycleAiMode() },
+                    onCycleTimeOfDay = { viewModel.cycleTimeOfDay() },
+                    onToggleAutoPopulate = { viewModel.toggleAutoPopulate() },
+                    onSpawnEnemy = { type, count -> viewModel.spawnEnemyNearPlayer(type, count) },
+                    onSpawnChaosSquad = { viewModel.spawnChaosSquad() },
+                    onHealPlayer = { viewModel.healPlayer() },
+                    onClearWorld = { viewModel.clearAllEnemies() },
+                    onToggleMute = { viewModel.toggleMute() },
+                    onSignOut = {
+                        viewModel.flushPendingProgress()
+                        viewModel.leaveMultiplayerRoom()
+                        if (isGuest) {
+                            onExitToSignIn()
+                        } else {
+                            signOutUser(credentialManager = credentialManager, scope = scope)
                         }
-                    )
-                }
+                    }
+                )
 
-                ScreenDestination.SHOP -> {
+                if (isShopOpen) {
                     WeaponShopScreen(
                         progress = progress,
                         selectedWeapon = selectedShopWeapon,
@@ -267,48 +311,8 @@ private fun PlazaBlitzGameShell(
                         onSelectWeapon = { viewModel.selectShopWeapon(it) },
                         onBuyOrEquip = { viewModel.buyOrEquipWeapon(it) },
                         onUpgradeStat = { weapon, stat -> viewModel.upgradeWeaponStat(weapon, stat) },
-                        onBack = { viewModel.closeShopToHub() }
+                        onBack = { viewModel.setShopOpen(false) }
                     )
-                }
-
-                ScreenDestination.ARENA -> {
-                    val activeArena = arenaState
-                    if (activeArena == null) {
-                        CommandHubScreen(
-                            progress = progress,
-                            userEmail = userEmail,
-                            isGuest = isGuest,
-                            onStartStage = { stageNum -> viewModel.startStage(stageNum) },
-                            onOpenShop = { viewModel.openShop() },
-                            onSignOut = {
-                                if (isGuest) {
-                                    onExitGuestToSignIn()
-                                } else {
-                                    signOutUser(credentialManager = credentialManager, scope = scope)
-                                }
-                            }
-                        )
-                    } else {
-                        ArenaScreen(
-                            arenaState = activeArena,
-                            progress = progress,
-                            isMuted = isMuted,
-                            onAimAndFire = { x, y, firing -> viewModel.setAimAndFire(x, y, firing) },
-                            onStopFiring = { viewModel.stopFiring() },
-                            onSwitchWeapon = { viewModel.switchArenaWeapon(it) },
-                            onReload = { viewModel.triggerReload() },
-                            onToggleMute = { viewModel.toggleMute() },
-                            onPause = { viewModel.pauseArena() },
-                            onResume = { viewModel.resumeArena() },
-                            onRetry = { viewModel.startStage(activeArena.stage.stageNumber) },
-                            onNextStage = {
-                                val next = (activeArena.stage.stageNumber + 1).coerceAtMost(6)
-                                viewModel.startStage(next)
-                            },
-                            onOpenShop = { viewModel.exitArenaToShop() },
-                            onExitToHub = { viewModel.exitArenaToHub() }
-                        )
-                    }
                 }
             }
         }

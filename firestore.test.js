@@ -10,6 +10,7 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_123";
 const BOB_UID = "bob_456";
+const CHARLIE_UID = "charlie_789";
 
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
@@ -32,6 +33,36 @@ function validInitialProfile(uid, timestamp) {
     weaponFireRateLevels: { pistol: 1 },
     weaponCapacityLevels: { pistol: 1 },
     stageStars: {},
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+}
+
+function validPlayerEntry(name, x = 1600, y = 720) {
+  return {
+    name,
+    x,
+    y,
+    facingAngle: 0,
+    toolId: "pistol",
+    hp: 100,
+    sessionKills: 0,
+  };
+}
+
+function validRoom(roomCode, hostUid, timestamp) {
+  return {
+    roomCode,
+    hostUserId: hostUid,
+    hostName: "Alice",
+    publicRoom: true,
+    roomStatus: "open",
+    aiMode: "CHAOS_FFA",
+    sharedKills: 0,
+    memberUids: [hostUid],
+    players: {
+      [hostUid]: validPlayerEntry("Alice"),
+    },
     createdAt: timestamp,
     updatedAt: timestamp,
   };
@@ -61,7 +92,7 @@ beforeEach(async () => {
   }
 });
 
-test("Unauthenticated user cannot read or write user profiles", async () => {
+test("Unauthenticated user cannot read or write user profiles or rooms", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
   await assertFails(unauthDb.collection("users").get());
@@ -71,21 +102,19 @@ test("Unauthenticated user cannot read or write user profiles", async () => {
       .doc(ALICE_UID)
       .set(validInitialProfile(ALICE_UID, new Date(Date.now() - 1000)))
   );
+  await assertFails(unauthDb.collection("rooms").doc("PLZ101").get());
+  await assertFails(unauthDb.collection("rooms").where("publicRoom", "==", true).where("roomStatus", "==", "open").get());
 });
 
-test("Authenticated owner can create profile, upgrade weapon in shop, and commit stage tally", async () => {
+test("Authenticated owner can create profile, upgrade tool in shop, and commit tally", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 10000);
 
-  // Create initial profile (no @DocumentId `id` field)
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).set(validInitialProfile(ALICE_UID, created))
   );
-
-  // Read own profile
   await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
 
-  // Shop action: unlock dual_smg, equip it, spend coins, upgrade pistol damage
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       coins: 50,
@@ -98,7 +127,6 @@ test("Authenticated owner can create profile, upgrade weapon in shop, and commit
     })
   );
 
-  // Stage completion action: record kills, coins, stage stars, unlock stage 2
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       coins: 240,
@@ -136,58 +164,110 @@ test("Cross-user access and collection scraping are denied", async () => {
   );
 });
 
-test("Rejects @DocumentId id field, ghost fields, future timestamps, immutable createdAt mutation, and invalid shop values", async () => {
+test("Multiplayer rooms: create, public query, join, own-player sync, spawn broadcast, leave, and terminal close", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
   const created = new Date(Date.now() - 10000);
 
-  // Reject document with `id` key
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).set({
-      ...validInitialProfile(ALICE_UID, created),
-      id: ALICE_UID,
-    })
-  );
-
-  // Reject shadow ghost field
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).set({
-      ...validInitialProfile(ALICE_UID, created),
-      isAdmin: true,
-    })
-  );
-
-  // Reject future timestamp
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).set(
-      validInitialProfile(ALICE_UID, new Date(Date.now() + 60000))
-    )
-  );
-
-  // Create valid doc first
+  // Alice creates public room PLZ777
   await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).set(validInitialProfile(ALICE_UID, created))
+    aliceDb.collection("rooms").doc("PLZ777").set(validRoom("PLZ777", ALICE_UID, created))
   );
 
-  // Reject immutable createdAt mutation
+  // Filtered public open room query succeeds; unfiltered query fails
+  await assertSucceeds(
+    bobDb.collection("rooms").where("publicRoom", "==", true).where("roomStatus", "==", "open").get()
+  );
+  await assertFails(bobDb.collection("rooms").get());
+
+  // Non-member Charlie cannot sync state or spawn enemies before joining
   await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      createdAt: new Date(Date.now() - 500),
-      updatedAt: new Date(Date.now() - 500),
+    charlieDb.collection("rooms").doc("PLZ777").update({
+      sharedKills: 5,
+      updatedAt: new Date(Date.now() - 1000),
     })
   );
 
-  // Reject weapon upgrade level out of bounds (> 5)
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      weaponDamageLevels: { pistol: 99 },
-      updatedAt: new Date(Date.now() - 500),
+  // Bob joins room cleanly
+  await assertSucceeds(
+    bobDb.collection("rooms").doc("PLZ777").update({
+      memberUids: [ALICE_UID, BOB_UID],
+      [`players.${BOB_UID}`]: validPlayerEntry("Bob", 1680, 740),
+      updatedAt: new Date(Date.now() - 3000),
     })
   );
 
-  // Reject equipping an unowned weapon
+  // Bob CANNOT overwrite Alice's player entry
   await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).update({
-      equippedWeaponId: "blast_launcher",
+    bobDb.collection("rooms").doc("PLZ777").update({
+      [`players.${ALICE_UID}`]: validPlayerEntry("HackedAlice", 100, 100),
+      updatedAt: new Date(Date.now() - 2500),
+    })
+  );
+
+  // Bob updates own position + sharedKills + latestSpawn with his own UID
+  await assertSucceeds(
+    bobDb.collection("rooms").doc("PLZ777").update({
+      [`players.${BOB_UID}`]: validPlayerEntry("Bob", 1720, 760),
+      sharedKills: 3,
+      latestSpawn: {
+        seq: 1,
+        typeId: "win_xp",
+        count: 2,
+        x: 1740,
+        y: 780,
+        byUid: BOB_UID,
+      },
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Alice updates her own position while Bob's latestSpawn remains on document
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc("PLZ777").update({
+      [`players.${ALICE_UID}`]: validPlayerEntry("Alice", 1550, 700),
+      updatedAt: new Date(Date.now() - 1500),
+    })
+  );
+
+  // Reject ghost field on room creation
+  await assertFails(
+    aliceDb.collection("rooms").doc("PLZ888").set({
+      ...validRoom("PLZ888", ALICE_UID, created),
+      isAdminRoom: true,
+    })
+  );
+
+  // Non-host Bob leaves room cleanly (Action 2)
+  await assertSucceeds(
+    bobDb.collection("rooms").doc("PLZ777").update({
+      memberUids: [ALICE_UID],
+      players: {
+        [ALICE_UID]: validPlayerEntry("Alice", 1550, 700),
+      },
+      updatedAt: new Date(Date.now() - 1300),
+    })
+  );
+
+  // Non-host Bob cannot close Alice's room
+  await assertFails(
+    bobDb.collection("rooms").doc("PLZ777").update({
+      roomStatus: "closed",
+      updatedAt: new Date(Date.now() - 1200),
+    })
+  );
+
+  // Host Alice closes the room -> further updates are locked!
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc("PLZ777").update({
+      roomStatus: "closed",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("rooms").doc("PLZ777").update({
+      sharedKills: 99,
       updatedAt: new Date(Date.now() - 500),
     })
   );

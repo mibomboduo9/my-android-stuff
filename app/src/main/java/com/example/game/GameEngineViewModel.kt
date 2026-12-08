@@ -4,14 +4,15 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.EnemyType
+import com.example.data.MultiplayerRepository
+import com.example.data.MultiplayerRoom
 import com.example.data.PlayerProgress
 import com.example.data.ProgressSource
-import com.example.data.StageCatalog
-import com.example.data.StageConfig
 import com.example.data.WeaponType
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,7 +24,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.random.Random
 
 sealed interface ProgressUiState {
@@ -34,13 +40,36 @@ sealed interface ProgressUiState {
 
 class GameEngineViewModel(
     private val progressSource: ProgressSource,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val playerDisplayName: String = "Player",
+    val isGuest: Boolean = true,
+    private val multiplayerRepository: MultiplayerRepository? = null
 ) : ViewModel() {
 
     val soundEngine = ArcadeSoundEngine()
 
-    private val _screen = MutableStateFlow(ScreenDestination.HUB)
-    val screen: StateFlow<ScreenDestination> = _screen.asStateFlow()
+    val isMultiplayerCapable: Boolean = !isGuest && multiplayerRepository != null
+
+    private val _isShopOpen = MutableStateFlow(false)
+    val isShopOpen: StateFlow<Boolean> = _isShopOpen.asStateFlow()
+
+    private val _isSpawnerOpen = MutableStateFlow(false)
+    val isSpawnerOpen: StateFlow<Boolean> = _isSpawnerOpen.asStateFlow()
+
+    private val _isMultiplayerOpen = MutableStateFlow(false)
+    val isMultiplayerOpen: StateFlow<Boolean> = _isMultiplayerOpen.asStateFlow()
+
+    private val _activeRoom = MutableStateFlow<MultiplayerRoom?>(null)
+    val activeRoom: StateFlow<MultiplayerRoom?> = _activeRoom.asStateFlow()
+
+    private val _publicRooms = MutableStateFlow<List<MultiplayerRoom>>(emptyList())
+    val publicRooms: StateFlow<List<MultiplayerRoom>> = _publicRooms.asStateFlow()
+
+    private val _multiplayerMessage = MutableStateFlow<String?>(null)
+    val multiplayerMessage: StateFlow<String?> = _multiplayerMessage.asStateFlow()
+
+    private val _isMultiplayerBusy = MutableStateFlow(false)
+    val isMultiplayerBusy: StateFlow<Boolean> = _isMultiplayerBusy.asStateFlow()
 
     private val _selectedShopWeapon = MutableStateFlow(WeaponType.PISTOL)
     val selectedShopWeapon: StateFlow<WeaponType> = _selectedShopWeapon.asStateFlow()
@@ -51,12 +80,20 @@ class GameEngineViewModel(
     private val _isMuted = MutableStateFlow(false)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
 
-    private val _arenaState = MutableStateFlow<ArenaUiState?>(null)
-    val arenaState: StateFlow<ArenaUiState?> = _arenaState.asStateFlow()
+    private val _worldState = MutableStateFlow(createInitialWorldState())
+    val worldState: StateFlow<SandboxWorldState> = _worldState.asStateFlow()
+
+    private val _unflushedKills = MutableStateFlow(0)
+    val unflushedKills: StateFlow<Int> = _unflushedKills.asStateFlow()
+
+    private val _unflushedCoins = MutableStateFlow(0)
+    val unflushedCoins: StateFlow<Int> = _unflushedCoins.asStateFlow()
 
     val progressState: StateFlow<ProgressUiState> = progressSource.observeProgress()
         .map<PlayerProgress?, ProgressUiState> { profile ->
-            ProgressUiState.Ready(profile ?: PlayerProgress(userId = currentUserId))
+            val resolved = profile ?: PlayerProgress(userId = currentUserId)
+            syncEquippedToolFromProgress(resolved)
+            ProgressUiState.Ready(resolved)
         }
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
@@ -74,17 +111,38 @@ class GameEngineViewModel(
         )
 
     private var loopJob: Job? = null
+    private var publicRoomsJob: Job? = null
+    private var roomObserverJob: Job? = null
+    private var roomSyncJob: Job? = null
     private var nextEntityId = 1L
     private var nextDamageTextId = 1L
-    private var spawnAccumulatorMs = 0L
-    private var lastShotTimeMs = 0L
-    private var reloadAccumulatorMs = 0L
-    private var resultCommitted = false
+    private var nextBombId = 1L
+    private var nextSpawnSeq = 1L
+    private var lastSeenRemoteSpawnSeq = 0L
+    private var lastActionTimeMs = 0L
+    private var autoSpawnTimerSec = 0f
+
+    @Volatile
+    private var moveInputX = 0f
+
+    @Volatile
+    private var moveInputY = 0f
+
+    private var pendingKillsTotal = 0
+    private var pendingCoins = 0
+    private var pendingRoomSharedKills = 0L
+    private var pendingWin95 = 0
+    private var pendingWinXp = 0
+    private var pendingWin7 = 0
+    private var pendingWin11 = 0
+    private var pendingStickman = 0
+    private var pendingBoss = 0
 
     init {
         viewModelScope.launch {
             progressSource.ensureInitialProfile()
         }
+        startSimulationLoop()
     }
 
     fun retryInitialSync() {
@@ -93,16 +151,213 @@ class GameEngineViewModel(
         }
     }
 
-    fun openShop(initialWeapon: WeaponType? = null) {
-        val current = currentProgressOrDefault()
-        _selectedShopWeapon.value = initialWeapon ?: WeaponType.fromId(current.equippedWeaponId)
-        _shopMessage.value = null
-        _screen.value = ScreenDestination.SHOP
+    private fun syncEquippedToolFromProgress(progress: PlayerProgress) {
+        val tool = WeaponType.fromId(progress.equippedWeaponId)
+        _worldState.update { state ->
+            if (state.equippedTool != tool && tool.id in progress.unlockedWeapons) {
+                state.copy(equippedTool = tool)
+            } else {
+                state
+            }
+        }
     }
 
-    fun closeShopToHub() {
-        _shopMessage.value = null
-        _screen.value = ScreenDestination.HUB
+    fun setMoveInput(dx: Float, dy: Float) {
+        val mag = hypot(dx, dy)
+        if (mag > 1f) {
+            moveInputX = dx / mag
+            moveInputY = dy / mag
+        } else {
+            moveInputX = dx
+            moveInputY = dy
+        }
+    }
+
+    fun setShopOpen(open: Boolean) {
+        if (open) {
+            flushPendingProgress()
+            val p = currentProgressOrDefault()
+            _selectedShopWeapon.value = WeaponType.fromId(p.equippedWeaponId)
+            _shopMessage.value = null
+            _isSpawnerOpen.value = false
+            _isMultiplayerOpen.value = false
+        }
+        _isShopOpen.value = open
+        _worldState.update { it.copy(isPaused = open) }
+    }
+
+    fun setSpawnerOpen(open: Boolean) {
+        _isSpawnerOpen.value = open
+        if (open) {
+            _isShopOpen.value = false
+            _isMultiplayerOpen.value = false
+        }
+    }
+
+    fun setMultiplayerOpen(open: Boolean) {
+        _isMultiplayerOpen.value = open
+        if (open) {
+            _isShopOpen.value = false
+            _isSpawnerOpen.value = false
+            _multiplayerMessage.value = null
+            startObservingPublicRooms()
+        } else {
+            publicRoomsJob?.cancel()
+            publicRoomsJob = null
+        }
+    }
+
+    private fun startObservingPublicRooms() {
+        val repo = multiplayerRepository ?: return
+        if (!isMultiplayerCapable) return
+        publicRoomsJob?.cancel()
+        publicRoomsJob = viewModelScope.launch {
+            repo.observePublicOpenRooms()
+                .catch { err ->
+                    if (err is CancellationException) throw err
+                    _multiplayerMessage.value = err.message ?: "Failed to load open rooms."
+                }
+                .collect { rooms ->
+                    _publicRooms.value = rooms
+                }
+        }
+    }
+
+    fun createMultiplayerRoom(publicRoom: Boolean) {
+        val repo = multiplayerRepository ?: return
+        if (!isMultiplayerCapable || _isMultiplayerBusy.value) return
+        val s = _worldState.value
+        _isMultiplayerBusy.value = true
+        _multiplayerMessage.value = null
+        viewModelScope.launch {
+            val res = repo.createRoom(
+                hostName = playerDisplayName,
+                publicRoom = publicRoom,
+                aiMode = s.aiMode,
+                playerX = s.playerX,
+                playerY = s.playerY,
+                facingAngle = s.playerFacingAngle,
+                toolId = s.equippedTool.id,
+                hp = s.playerHp
+            )
+            _isMultiplayerBusy.value = false
+            res.onSuccess { code ->
+                _multiplayerMessage.value = "Room $code ready! Share this code."
+                attachToRoom(code)
+            }.onFailure { e ->
+                _multiplayerMessage.value = e.message ?: "Could not create room."
+            }
+        }
+    }
+
+    fun joinMultiplayerRoom(roomCode: String) {
+        val repo = multiplayerRepository ?: return
+        if (!isMultiplayerCapable || _isMultiplayerBusy.value) return
+        val s = _worldState.value
+        _isMultiplayerBusy.value = true
+        _multiplayerMessage.value = null
+        viewModelScope.launch {
+            val res = repo.joinRoom(
+                roomCode = roomCode,
+                playerName = playerDisplayName,
+                playerX = s.playerX,
+                playerY = s.playerY,
+                facingAngle = s.playerFacingAngle,
+                toolId = s.equippedTool.id,
+                hp = s.playerHp
+            )
+            _isMultiplayerBusy.value = false
+            res.onSuccess { code ->
+                _multiplayerMessage.value = "Joined room $code!"
+                _isMultiplayerOpen.value = false
+                attachToRoom(code)
+            }.onFailure { e ->
+                _multiplayerMessage.value = e.message ?: "Could not join room."
+            }
+        }
+    }
+
+    fun leaveMultiplayerRoom() {
+        val room = _activeRoom.value ?: return
+        val repo = multiplayerRepository ?: return
+        roomObserverJob?.cancel()
+        roomSyncJob?.cancel()
+        roomObserverJob = null
+        roomSyncJob = null
+        _activeRoom.value = null
+        _worldState.update { it.copy(remotePlayers = emptyList()) }
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                repo.leaveOrCloseRoom(room.roomCode, room.hostUserId == currentUserId)
+            }
+        }
+    }
+
+    private fun attachToRoom(roomCode: String) {
+        val repo = multiplayerRepository ?: return
+        roomObserverJob?.cancel()
+        roomSyncJob?.cancel()
+        lastSeenRemoteSpawnSeq = 0L
+        pendingRoomSharedKills = 0L
+
+        roomObserverJob = viewModelScope.launch {
+            repo.observeRoom(roomCode)
+                .catch { err ->
+                    if (err is CancellationException) throw err
+                    _multiplayerMessage.value = err.message ?: "Multiplayer connection lost."
+                    _activeRoom.value = null
+                    _worldState.update { it.copy(remotePlayers = emptyList()) }
+                }
+                .collect { room ->
+                    if (room == null || room.roomStatus != "open") {
+                        if (_activeRoom.value != null) {
+                            _multiplayerMessage.value = "Room closed by host."
+                        }
+                        _activeRoom.value = null
+                        _worldState.update { it.copy(remotePlayers = emptyList()) }
+                        roomSyncJob?.cancel()
+                        return@collect
+                    }
+                    _activeRoom.value = room
+                    val remotes = room.extractRemotePlayers(currentUserId)
+                    val syncedAi = WorldAiMode.entries.firstOrNull { it.name == room.aiMode }
+                    _worldState.update { cur ->
+                        cur.copy(
+                            remotePlayers = remotes,
+                            aiMode = syncedAi ?: cur.aiMode
+                        )
+                    }
+                    val signal = room.extractSpawnEvent()
+                    if (signal != null && signal.byUid != currentUserId && signal.seq > lastSeenRemoteSpawnSeq) {
+                        lastSeenRemoteSpawnSeq = signal.seq
+                        spawnEnemyNearPoint(signal.type, signal.count, signal.x, signal.y)
+                    }
+                }
+        }
+
+        roomSyncJob = viewModelScope.launch {
+            while (isActive) {
+                delay(240L)
+                val room = _activeRoom.value ?: break
+                val s = _worldState.value
+                val killDelta = pendingRoomSharedKills
+                pendingRoomSharedKills = 0L
+                val res = repo.syncPlayerState(
+                    roomCode = room.roomCode,
+                    playerName = playerDisplayName,
+                    x = s.playerX,
+                    y = s.playerY,
+                    facingAngle = s.playerFacingAngle,
+                    toolId = s.equippedTool.id,
+                    hp = s.playerHp,
+                    sessionKills = s.sessionStats.sessionKills,
+                    sharedKillDelta = killDelta
+                )
+                if (res.isFailure && killDelta > 0L) {
+                    pendingRoomSharedKills += killDelta
+                }
+            }
+        }
     }
 
     fun selectShopWeapon(weapon: WeaponType) {
@@ -116,9 +371,28 @@ class GameEngineViewModel(
         soundEngine.isMuted = next
     }
 
+    fun switchEquippedTool(weapon: WeaponType) {
+        val p = currentProgressOrDefault()
+        if (weapon.id !in p.unlockedWeapons) return
+        _worldState.update { it.copy(equippedTool = weapon, grabbedEnemyId = null) }
+        viewModelScope.launch {
+            progressSource.commitShopUpdate(
+                coins = p.coins + pendingCoins,
+                equippedWeaponId = weapon.id,
+                unlockedWeapons = p.unlockedWeapons,
+                weaponDamageLevels = p.weaponDamageLevels,
+                weaponFireRateLevels = p.weaponFireRateLevels,
+                weaponCapacityLevels = p.weaponCapacityLevels
+            )
+            pendingCoins = 0
+            _unflushedCoins.value = 0
+        }
+    }
+
     fun buyOrEquipWeapon(weapon: WeaponType) {
         val p = currentProgressOrDefault()
         if (weapon.id in p.unlockedWeapons) {
+            _worldState.update { it.copy(equippedTool = weapon, grabbedEnemyId = null) }
             if (p.equippedWeaponId == weapon.id) return
             viewModelScope.launch {
                 val res = progressSource.commitShopUpdate(
@@ -129,15 +403,11 @@ class GameEngineViewModel(
                     weaponFireRateLevels = p.weaponFireRateLevels,
                     weaponCapacityLevels = p.weaponCapacityLevels
                 )
-                if (res.isFailure) {
-                    _shopMessage.value = "Sync failed: ${res.exceptionOrNull()?.localizedMessage ?: "Try again"}"
-                } else {
-                    _shopMessage.value = "Equipped ${weapon.displayName}"
-                }
+                _shopMessage.value = if (res.isSuccess) "Equipped ${weapon.displayName}" else "Sync failed"
             }
         } else {
             if (p.coins < weapon.unlockCost) {
-                _shopMessage.value = "Need ${weapon.unlockCost - p.coins} more coins to unlock."
+                _shopMessage.value = "Need ${weapon.unlockCost - p.coins} more coins."
                 return
             }
             val newCoins = p.coins - weapon.unlockCost
@@ -145,6 +415,7 @@ class GameEngineViewModel(
             val newDmg = p.weaponDamageLevels.toMutableMap().apply { putIfAbsent(weapon.id, 1L) }
             val newRate = p.weaponFireRateLevels.toMutableMap().apply { putIfAbsent(weapon.id, 1L) }
             val newCap = p.weaponCapacityLevels.toMutableMap().apply { putIfAbsent(weapon.id, 1L) }
+            _worldState.update { it.copy(equippedTool = weapon, grabbedEnemyId = null) }
             viewModelScope.launch {
                 val res = progressSource.commitShopUpdate(
                     coins = newCoins,
@@ -154,11 +425,7 @@ class GameEngineViewModel(
                     weaponFireRateLevels = newRate,
                     weaponCapacityLevels = newCap
                 )
-                if (res.isFailure) {
-                    _shopMessage.value = "Purchase failed: ${res.exceptionOrNull()?.localizedMessage ?: "Try again"}"
-                } else {
-                    _shopMessage.value = "Unlocked & equipped ${weapon.displayName}!"
-                }
+                _shopMessage.value = if (res.isSuccess) "Unlocked ${weapon.displayName}!" else "Purchase failed"
             }
         }
     }
@@ -166,7 +433,7 @@ class GameEngineViewModel(
     fun upgradeWeaponStat(weapon: WeaponType, stat: WeaponStat) {
         val p = currentProgressOrDefault()
         if (weapon.id !in p.unlockedWeapons) {
-            _shopMessage.value = "Unlock this weapon first."
+            _shopMessage.value = "Unlock this tool first."
             return
         }
         val currentLv = when (stat) {
@@ -175,7 +442,7 @@ class GameEngineViewModel(
             WeaponStat.CAPACITY -> p.capacityLevel(weapon.id)
         }
         if (currentLv >= 5) {
-            _shopMessage.value = "Already at max level (Lv 5)."
+            _shopMessage.value = "Max level (Lv 5)."
             return
         }
         val cost = weapon.upgradeCost(currentLv)
@@ -200,546 +467,943 @@ class GameEngineViewModel(
                 weaponFireRateLevels = newRate,
                 weaponCapacityLevels = newCap
             )
-            if (res.isFailure) {
-                _shopMessage.value = "Upgrade failed: ${res.exceptionOrNull()?.localizedMessage ?: "Try again"}"
-            } else {
-                _shopMessage.value = "${weapon.displayName} ${stat.label} -> Lv ${currentLv + 1}"
+            _shopMessage.value = if (res.isSuccess) "${weapon.displayName} ${stat.label} -> Lv ${currentLv + 1}" else "Upgrade failed"
+        }
+    }
+
+    fun cycleAiMode() {
+        var updatedMode = WorldAiMode.CHAOS_FFA
+        _worldState.update { state ->
+            val modes = WorldAiMode.entries
+            val next = modes[(modes.indexOf(state.aiMode) + 1) % modes.size]
+            updatedMode = next
+            state.copy(aiMode = next)
+        }
+        val room = _activeRoom.value
+        if (room != null && multiplayerRepository != null) {
+            viewModelScope.launch {
+                multiplayerRepository.updateRoomAiMode(room.roomCode, updatedMode)
             }
         }
     }
 
-    fun startStage(stageNumber: Int) {
-        val progress = currentProgressOrDefault()
-        val clampedStage = stageNumber.coerceIn(1, progress.highestUnlockedStage.toInt().coerceIn(1, 6))
-        val stage = StageCatalog.getStage(clampedStage)
-        val weapon = WeaponType.fromId(progress.equippedWeaponId)
-        val maxMag = weapon.magSizeForLevel(progress.capacityLevel(weapon.id))
-
-        spawnAccumulatorMs = stage.spawnIntervalMs - 250L
-        lastShotTimeMs = 0L
-        reloadAccumulatorMs = 0L
-        resultCommitted = false
-
-        _arenaState.value = ArenaUiState(
-            stage = stage,
-            outcome = BattleOutcome.ACTIVE,
-            equippedWeapon = weapon,
-            ammoInMag = maxMag,
-            maxMagSize = maxMag
-        )
-        _screen.value = ScreenDestination.ARENA
-        startGameLoop()
+    fun cycleTimeOfDay() {
+        _worldState.update { state ->
+            val times = WorldTimeOfDay.entries
+            val next = times[(times.indexOf(state.timeOfDay) + 1) % times.size]
+            state.copy(timeOfDay = next)
+        }
     }
 
-    fun switchArenaWeapon(weapon: WeaponType) {
-        val progress = currentProgressOrDefault()
-        if (weapon.id !in progress.unlockedWeapons) return
-        val maxMag = weapon.magSizeForLevel(progress.capacityLevel(weapon.id))
-        reloadAccumulatorMs = 0L
-        _arenaState.update { state ->
-            state?.copy(
-                equippedWeapon = weapon,
-                ammoInMag = maxMag,
-                maxMagSize = maxMag,
-                isReloading = false,
-                reloadProgress = 0f
+    fun toggleAutoPopulate() {
+        _worldState.update { it.copy(autoPopulate = !it.autoPopulate) }
+    }
+
+    fun healPlayer() {
+        _worldState.update { it.copy(playerHp = it.playerMaxHp) }
+    }
+
+    fun clearAllEnemies() {
+        _worldState.update { it.copy(enemies = emptyList(), grabbedEnemyId = null, bombs = emptyList()) }
+    }
+
+    fun spawnEnemyNearPlayer(type: EnemyType, count: Int = 1) {
+        val state = _worldState.value
+        spawnEnemyNearPoint(type, count, state.playerX, state.playerY)
+        val room = _activeRoom.value
+        if (room != null && multiplayerRepository != null) {
+            val seq = System.currentTimeMillis() + (nextSpawnSeq++)
+            viewModelScope.launch {
+                multiplayerRepository.broadcastSpawn(
+                    roomCode = room.roomCode,
+                    seq = seq,
+                    type = type,
+                    count = count,
+                    x = state.playerX,
+                    y = state.playerY
+                )
+            }
+        }
+    }
+
+    private fun spawnEnemyNearPoint(type: EnemyType, count: Int, anchorX: Float, anchorY: Float) {
+        _worldState.update { state ->
+            val list = state.enemies.toMutableList()
+            repeat(count) {
+                if (list.size >= 45) return@repeat
+                val angle = Random.nextFloat() * 6.28f
+                val dist = 150f + Random.nextFloat() * 140f
+                val sx = (anchorX + cos(angle) * dist).coerceIn(110f, state.worldWidth - 110f)
+                val sy = (anchorY + sin(angle) * dist).coerceIn(state.walkableMinY, state.worldHeight - 75f)
+                list.add(createEnemy(type, sx, sy))
+            }
+            state.copy(enemies = list)
+        }
+    }
+
+    fun spawnChaosSquad() {
+        val types = listOf(
+            EnemyType.WIN_95,
+            EnemyType.WIN_XP,
+            EnemyType.WIN_7,
+            EnemyType.WIN_11,
+            EnemyType.STICKMAN,
+            EnemyType.STICKMAN
+        )
+        _worldState.update { state ->
+            val list = state.enemies.toMutableList()
+            for (type in types) {
+                if (list.size >= 45) break
+                val angle = Random.nextFloat() * 6.28f
+                val dist = 160f + Random.nextFloat() * 180f
+                val sx = (state.playerX + cos(angle) * dist).coerceIn(110f, state.worldWidth - 110f)
+                val sy = (state.playerY + sin(angle) * dist).coerceIn(state.walkableMinY, state.worldHeight - 75f)
+                list.add(createEnemy(type, sx, sy))
+            }
+            state.copy(enemies = list)
+        }
+        val room = _activeRoom.value
+        val s = _worldState.value
+        if (room != null && multiplayerRepository != null) {
+            val seq = System.currentTimeMillis() + (nextSpawnSeq++)
+            viewModelScope.launch {
+                multiplayerRepository.broadcastSpawn(
+                    roomCode = room.roomCode,
+                    seq = seq,
+                    type = EnemyType.WIN_11,
+                    count = 4,
+                    x = s.playerX,
+                    y = s.playerY
+                )
+            }
+        }
+    }
+
+    fun triggerDash() {
+        val state = _worldState.value
+        if (state.dashCooldown > 0f || state.isPaused) return
+        val dirX = if (hypot(moveInputX, moveInputY) > 0.1f) moveInputX else cos(state.playerFacingAngle)
+        val dirY = if (hypot(moveInputX, moveInputY) > 0.1f) moveInputY else sin(state.playerFacingAngle)
+        val mag = hypot(dirX, dirY).coerceAtLeast(0.01f)
+        _worldState.update {
+            it.copy(
+                playerVx = (dirX / mag) * 840f,
+                playerVy = (dirY / mag) * 840f,
+                dashActiveTimer = 0.18f,
+                dashCooldown = 0.9f
             )
         }
-    }
-
-    fun triggerReload() {
-        val current = _arenaState.value ?: return
-        if (current.outcome != BattleOutcome.ACTIVE || current.isReloading || current.ammoInMag >= current.maxMagSize) {
-            return
-        }
-        reloadAccumulatorMs = 0L
         soundEngine.playReload()
-        _arenaState.update { it?.copy(isReloading = true, reloadProgress = 0f) }
     }
 
-    fun setAimAndFire(normX: Float, normY: Float, firing: Boolean) {
-        val clampedX = normX.coerceIn(0.05f, 0.97f)
-        val clampedY = normY.coerceIn(0.12f, 0.93f)
-        _arenaState.update { state ->
-            state?.copy(aimX = clampedX, aimY = clampedY, isFiring = firing)
-        }
-        if (firing) {
-            attemptFire(clampedX, clampedY)
-        }
+    fun triggerPrimaryAction() {
+        val s = _worldState.value
+        val targetX = s.playerX + cos(s.playerFacingAngle) * 110f
+        val targetY = s.playerY + sin(s.playerFacingAngle) * 110f
+        executeToolAt(targetX, targetY)
     }
 
-    fun stopFiring() {
-        _arenaState.update { it?.copy(isFiring = false) }
+    fun onWorldTap(worldX: Float, worldY: Float) {
+        val s = _worldState.value
+        val angle = atan2(worldY - s.playerY, worldX - s.playerX)
+        _worldState.update { it.copy(playerFacingAngle = angle) }
+        executeToolAt(worldX, worldY)
     }
 
-    fun pauseArena() {
-        _arenaState.update { state ->
-            if (state?.outcome == BattleOutcome.ACTIVE) state.copy(outcome = BattleOutcome.PAUSED, isFiring = false) else state
-        }
-    }
-
-    fun resumeArena() {
-        _arenaState.update { state ->
-            if (state?.outcome == BattleOutcome.PAUSED) state.copy(outcome = BattleOutcome.ACTIVE) else state
-        }
-    }
-
-    fun exitArenaToHub() {
-        stopGameLoop()
-        _arenaState.value = null
-        _screen.value = ScreenDestination.HUB
-    }
-
-    fun exitArenaToShop() {
-        stopGameLoop()
-        _arenaState.value = null
-        openShop()
-    }
-
-    private fun startGameLoop() {
-        loopJob?.cancel()
-        loopJob = viewModelScope.launch {
-            var prevTime = System.nanoTime()
-            while (isActive) {
-                delay(16L)
-                val now = System.nanoTime()
-                val dt = ((now - prevTime) / 1_000_000_000f).coerceIn(0.005f, 0.05f)
-                prevTime = now
-                tickSimulation(dt)
-            }
-        }
-    }
-
-    private fun stopGameLoop() {
-        loopJob?.cancel()
-        loopJob = null
-    }
-
-    private fun tickSimulation(dt: Float) {
-        val current = _arenaState.value ?: return
-        if (current.outcome != BattleOutcome.ACTIVE) return
-
+    private fun executeToolAt(worldX: Float, worldY: Float) {
+        val state = _worldState.value
+        if (state.isPaused) return
         val progress = currentProgressOrDefault()
-        val dtMs = (dt * 1000f).toLong()
-
-        // Reload progression
-        var isReloading = current.isReloading
-        var reloadProgress = current.reloadProgress
-        var ammoInMag = current.ammoInMag
-        if (isReloading) {
-            reloadAccumulatorMs += dtMs
-            reloadProgress = (reloadAccumulatorMs.toFloat() / current.equippedWeapon.reloadMs).coerceIn(0f, 1f)
-            if (reloadAccumulatorMs >= current.equippedWeapon.reloadMs) {
-                isReloading = false
-                reloadProgress = 0f
-                ammoInMag = current.maxMagSize
-            }
-        }
-
-        // Continuous firing while dragging
-        if (current.isFiring && !isReloading) {
-            attemptFire(current.aimX, current.aimY)
-        }
-
-        val stateAfterFire = _arenaState.value ?: return
-        if (stateAfterFire.outcome != BattleOutcome.ACTIVE) return
-
-        val stage = stateAfterFire.stage
-        val enemies = stateAfterFire.enemies.toMutableList()
-        var defenseHp = stateAfterFire.defenseHp
-        var bossSpawned = stateAfterFire.bossSpawned
-
-        // Spawn logic
-        val totalAccounted = stateAfterFire.sessionStats.stageKills + enemies.count { !it.isDying }
-        spawnAccumulatorMs += dtMs
-        if (spawnAccumulatorMs >= stage.spawnIntervalMs && totalAccounted < stage.targetKills) {
-            spawnAccumulatorMs = 0L
-            val spawnType = if (stage.hasBoss && !bossSpawned && stateAfterFire.sessionStats.stageKills >= stage.targetKills - 6) {
-                bossSpawned = true
-                EnemyType.BSOD_BOSS
-            } else {
-                stage.enemyPool[Random.nextInt(stage.enemyPool.size)]
-            }
-            val laneY = Random.nextFloat() * 0.44f + 0.40f
-            val scaledHp = (spawnType.baseHp * stage.hpMultiplier).toInt().coerceAtLeast(30)
-            enemies.add(
-                ActiveEnemy(
-                    instanceId = nextEntityId++,
-                    type = spawnType,
-                    x = 1.04f,
-                    y = laneY,
-                    maxHp = scaledHp,
-                    currentHp = scaledHp,
-                    speedPerSec = spawnType.speedPerSec * (0.94f + Random.nextFloat() * 0.14f),
-                    animPhase = Random.nextFloat() * 6.28f
-                )
-            )
-        }
-
-        // Update enemies
-        val updatedEnemies = mutableListOf<ActiveEnemy>()
-        for (enemy in enemies) {
-            if (enemy.isDying) {
-                val nextDeath = enemy.deathTimer - dt
-                if (nextDeath > 0f) {
-                    updatedEnemies.add(enemy.copy(deathTimer = nextDeath))
-                }
-                continue
-            }
-
-            val nextKnockback = enemy.knockbackVelocityX * 0.85f
-            val nextX = enemy.x - enemy.speedPerSec * dt + nextKnockback * dt
-            val nextFlash = (enemy.hitFlashTimer - dt).coerceAtLeast(0f)
-            val nextPopup = (enemy.statusPopupTimer - dt).coerceAtLeast(0f)
-            val nextPhase = enemy.animPhase + dt * (8.5f + enemy.speedPerSec * 12f)
-
-            if (nextX <= 0.11f) {
-                defenseHp = (defenseHp - enemy.type.damageToDefense).coerceAtLeast(0)
-                soundEngine.playBloodHit()
-            } else {
-                updatedEnemies.add(
-                    enemy.copy(
-                        x = nextX.coerceAtMost(1.06f),
-                        animPhase = nextPhase,
-                        hitFlashTimer = nextFlash,
-                        knockbackVelocityX = if (kotlin.math.abs(nextKnockback) < 0.002f) 0f else nextKnockback,
-                        statusPopupTimer = nextPopup
-                    )
-                )
-            }
-        }
-
-        // Update blood particles
-        val updatedParticles = stateAfterFire.bloodParticles.mapNotNull { p ->
-            val nl = p.life - dt
-            if (nl <= 0f) null
-            else p.copy(
-                x = p.x + p.vx * dt,
-                y = p.y + p.vy * dt,
-                vy = p.vy + 0.95f * dt,
-                life = nl
-            )
-        }
-
-        // Update ground decals
-        val updatedDecals = stateAfterFire.groundDecals.mapNotNull { d ->
-            val nl = d.life - dt
-            if (nl <= 0f) null else d.copy(life = nl)
-        }
-
-        // Update floating damage text
-        val updatedDmgText = stateAfterFire.damageTexts.mapNotNull { t ->
-            val nl = t.life - dt
-            if (nl <= 0f) null else t.copy(y = t.y - 0.085f * dt, life = nl)
-        }
-
-        // Update shot tracers
-        val updatedTracers = stateAfterFire.tracers.mapNotNull { tr ->
-            val nl = tr.life - dt
-            if (nl <= 0f) null else tr.copy(life = nl)
-        }
-
-        val nextComboTimer = (stateAfterFire.comboTimer - dt).coerceAtLeast(0f)
-        val nextComboCount = if (nextComboTimer <= 0f) 0 else stateAfterFire.comboCount
-        val nextShake = (stateAfterFire.screenShake - dt * 28f).coerceAtLeast(0f)
-        val nextMuzzle = (stateAfterFire.muzzleFlashTimer - dt).coerceAtLeast(0f)
-
-        val clearedStage = stateAfterFire.sessionStats.stageKills >= stage.targetKills &&
-            updatedEnemies.none { !it.isDying }
-        val failedStage = defenseHp <= 0
-
-        val nextOutcome = when {
-            failedStage -> BattleOutcome.DEFEAT
-            clearedStage -> BattleOutcome.VICTORY
-            else -> stateAfterFire.outcome
-        }
-
-        var finalStats = stateAfterFire.sessionStats
-        if (nextOutcome == BattleOutcome.VICTORY && !resultCommitted) {
-            resultCommitted = true
-            val hpRatio = defenseHp.toFloat() / stateAfterFire.maxDefenseHp
-            val stars = when {
-                hpRatio >= 0.78f -> 3
-                hpRatio >= 0.42f -> 2
-                else -> 1
-            }
-            val bonus = stage.clearBonusCoins
-            finalStats = finalStats.copy(
-                coinsEarned = finalStats.coinsEarned + bonus,
-                starsEarned = stars
-            )
-            soundEngine.playKill()
-            commitStageVictoryToCloud(progress, stage, finalStats)
-        } else if (nextOutcome == BattleOutcome.DEFEAT && !resultCommitted) {
-            resultCommitted = true
-            commitPartialKillsToCloud(progress, finalStats)
-        }
-
-        _arenaState.value = stateAfterFire.copy(
-            outcome = nextOutcome,
-            enemies = updatedEnemies,
-            bloodParticles = updatedParticles,
-            groundDecals = updatedDecals,
-            damageTexts = updatedDmgText,
-            tracers = updatedTracers,
-            ammoInMag = if (isReloading) stateAfterFire.ammoInMag else ammoInMag,
-            isReloading = isReloading,
-            reloadProgress = reloadProgress,
-            defenseHp = defenseHp,
-            comboCount = nextComboCount,
-            comboTimer = nextComboTimer,
-            screenShake = nextShake,
-            muzzleFlashTimer = nextMuzzle,
-            bossSpawned = bossSpawned,
-            sessionStats = finalStats
-        )
-    }
-
-    private fun attemptFire(targetX: Float, targetY: Float) {
-        val state = _arenaState.value ?: return
-        if (state.outcome != BattleOutcome.ACTIVE || state.isReloading) return
-
-        val progress = currentProgressOrDefault()
-        val weapon = state.equippedWeapon
+        val tool = state.equippedTool
         val nowMs = System.currentTimeMillis()
-        val cooldown = weapon.cooldownForLevel(progress.fireRateLevel(weapon.id))
-        if (nowMs - lastShotTimeMs < cooldown) return
+        val cooldown = tool.cooldownForLevel(progress.fireRateLevel(tool.id))
+        if (nowMs - lastActionTimeMs < cooldown) return
+        lastActionTimeMs = nowMs
 
-        if (state.ammoInMag <= 0) {
-            triggerReload()
+        val dmgBase = tool.damageForLevel(progress.damageLevel(tool.id))
+        val reach = tool.reachForLevel(progress.capacityLevel(tool.id))
+        val facingAngle = atan2(worldY - state.playerY, worldX - state.playerX)
+
+        // Special 1: Nitro Bomb Drop
+        if (tool == WeaponType.BLAST_LAUNCHER) {
+            val dropDist = hypot(worldX - state.playerX, worldY - state.playerY).coerceAtMost(reach)
+            val bx = (state.playerX + cos(facingAngle) * dropDist).coerceIn(80f, state.worldWidth - 80f)
+            val by = (state.playerY + sin(facingAngle) * dropDist).coerceIn(state.walkableMinY, state.worldHeight - 70f)
+            val bomb = WorldBomb(
+                id = nextBombId++,
+                x = bx,
+                y = by,
+                fuseRemaining = 0.85f,
+                maxFuse = 0.85f,
+                damage = dmgBase,
+                blastRadius = reach * 0.95f
+            )
+            soundEngine.playReload()
+            _worldState.update { it.copy(bombs = it.bombs + bomb, playerFacingAngle = facingAngle) }
             return
         }
 
-        lastShotTimeMs = nowMs
-        soundEngine.playWeaponFire(weapon)
-
-        val baseDmg = weapon.damageForLevel(progress.damageLevel(weapon.id))
-        val newAmmo = (state.ammoInMag - 1).coerceAtLeast(0)
-        var shouldAutoReload = false
-        if (newAmmo == 0) {
-            shouldAutoReload = true
-            reloadAccumulatorMs = 0L
-            soundEngine.playReload()
+        // Special 2: Gravity Fling (Grab then Throw!)
+        if (tool == WeaponType.SHOTGUN) {
+            val grabbedId = state.grabbedEnemyId
+            if (grabbedId != null) {
+                // Fling grabbed enemy in target direction!
+                val enemies = state.enemies.toMutableList()
+                val idx = enemies.indexOfFirst { it.instanceId == grabbedId && !it.isDying }
+                if (idx >= 0) {
+                    val e = enemies[idx]
+                    val throwVx = cos(facingAngle) * 920f
+                    val throwVy = sin(facingAngle) * 920f
+                    enemies[idx] = e.copy(
+                        isGrabbed = false,
+                        vx = throwVx,
+                        vy = throwVy,
+                        provoked = true
+                    )
+                    applyHitToEnemyIndex(
+                        idx = idx,
+                        damage = dmgBase,
+                        knockVx = throwVx,
+                        knockVy = throwVy,
+                        enemies = enemies,
+                        particles = state.bloodParticles.toMutableList(),
+                        decals = state.groundDecals.toMutableList(),
+                        dmgTexts = state.damageTexts.toMutableList(),
+                        isCritForced = true
+                    ) { updatedStats, hitCount, killCount ->
+                        soundEngine.playWeaponFire(tool)
+                        if (killCount > 0) soundEngine.playKill() else if (hitCount > 0) soundEngine.playBloodHit()
+                        _worldState.update {
+                            it.copy(
+                                enemies = enemies,
+                                grabbedEnemyId = null,
+                                playerFacingAngle = facingAngle,
+                                screenShake = 9f,
+                                sessionStats = updatedStats
+                            )
+                        }
+                    }
+                    return
+                }
+            } else {
+                // Find closest enemy within reach to grab
+                val target = state.enemies
+                    .filter { !it.isDying && hypot(it.x - state.playerX, it.y - state.playerY) <= reach }
+                    .minByOrNull { hypot(it.x - worldX, it.y - worldY) }
+                if (target != null) {
+                    soundEngine.playReload()
+                    _worldState.update { s ->
+                        s.copy(
+                            grabbedEnemyId = target.instanceId,
+                            playerFacingAngle = facingAngle,
+                            enemies = s.enemies.map {
+                                if (it.instanceId == target.instanceId) it.copy(isGrabbed = true, statusPopupTimer = 3.0f) else it
+                            }
+                        )
+                    }
+                    return
+                }
+            }
         }
 
+        // Standard Melee / Slash / Hammer AoE
+        soundEngine.playWeaponFire(tool)
         val enemies = state.enemies.toMutableList()
         val particles = state.bloodParticles.toMutableList()
         val decals = state.groundDecals.toMutableList()
         val dmgTexts = state.damageTexts.toMutableList()
-        val tracers = state.tracers.toMutableList()
+        val slashes = state.slashEffects.toMutableList()
 
-        val muzzleX = 0.08f
-        val muzzleY = 0.72f
-        tracers.add(
-            ShotTracer(
-                startX = muzzleX,
-                startY = muzzleY,
-                endX = targetX,
-                endY = targetY,
-                weapon = weapon,
-                life = 0.09f,
-                maxLife = 0.09f
+        slashes.add(
+            MeleeSlashEffect(
+                x = state.playerX,
+                y = state.playerY,
+                angleRad = facingAngle,
+                radius = reach,
+                arcDegrees = tool.arcDegrees,
+                weapon = tool,
+                life = 0.16f,
+                maxLife = 0.16f
             )
         )
 
         var stats = state.sessionStats
         var combo = state.comboCount
         var comboTimer = state.comboTimer
-        var anyHit = false
-        var anyKill = false
+        var hitCount = 0
+        var killCount = 0
 
-        val hitIndices = mutableListOf<Int>()
+        val halfArcRad = (tool.arcDegrees * 0.5f) * (PI.toFloat() / 180f)
         for (i in enemies.indices) {
             val e = enemies[i]
             if (e.isDying) continue
-            val hitboxScale = e.type.scaleFactor * (0.78f + e.y * 0.35f)
-            val effectiveRadius = weapon.hitRadiusNormalized * hitboxScale
-            val dist = hypot(e.x - targetX, (e.y - 0.04f) - targetY)
-            if (dist <= effectiveRadius) {
-                hitIndices.add(i)
-                if (!weapon.piercesTargets && weapon.splashRadiusNormalized <= 0f) break
-            }
-        }
-
-        // Splash damage for shotgun / launcher if primary hit or direct detonation
-        if (weapon.splashRadiusNormalized > 0f && (hitIndices.isNotEmpty() || weapon == WeaponType.BLAST_LAUNCHER)) {
-            for (i in enemies.indices) {
-                if (i in hitIndices || enemies[i].isDying) continue
-                val dist = hypot(enemies[i].x - targetX, enemies[i].y - targetY)
-                if (dist <= weapon.splashRadiusNormalized) {
-                    hitIndices.add(i)
+            val dx = e.x - state.playerX
+            val dy = e.y - state.playerY
+            val dist = hypot(dx, dy)
+            val bodyMargin = 38f * e.type.scaleFactor
+            if (dist <= reach + bodyMargin) {
+                val angleToEnemy = atan2(dy, dx)
+                val angleDiff = kotlin.math.abs(normalizeAngle(angleToEnemy - facingAngle))
+                if (tool.arcDegrees >= 359f || angleDiff <= halfArcRad || dist <= 55f) {
+                    hitCount++
+                    val isCrit = Random.nextFloat() < 0.24f
+                    val dmg = if (isCrit) (dmgBase * 1.55f).toInt() else dmgBase
+                    val dirMag = dist.coerceAtLeast(1f)
+                    val knockStrength = when (tool) {
+                        WeaponType.RAIL_RIFLE -> 640f
+                        WeaponType.DUAL_SMG -> 340f
+                        else -> 420f
+                    }
+                    val kvx = (dx / dirMag) * knockStrength
+                    val kvy = (dy / dirMag) * knockStrength
+                    val killed = applySingleHit(
+                        idx = i,
+                        dmg = dmg,
+                        isCrit = isCrit,
+                        kvx = kvx,
+                        kvy = kvy,
+                        enemies = enemies,
+                        particles = particles,
+                        decals = decals,
+                        dmgTexts = dmgTexts
+                    )
+                    if (killed) {
+                        killCount++
+                        combo++
+                        comboTimer = 2.8f
+                        stats = recordKillInStats(stats, e.type, combo)
+                    }
                 }
             }
         }
 
-        for (idx in hitIndices) {
-            val enemy = enemies[idx]
-            anyHit = true
-            val isCrit = Random.nextFloat() < 0.22f
-            val dmg = if (isCrit) (baseDmg * 1.55f).toInt() else baseDmg
-            val remainingHp = (enemy.currentHp - dmg).coerceAtLeast(0)
+        if (killCount > 0) soundEngine.playKill() else if (hitCount > 0) soundEngine.playBloodHit()
 
-            // Spawn crimson blood particles
-            val burstCount = if (remainingHp == 0) 18 else 10
-            repeat(burstCount) {
-                val angle = Random.nextFloat() * 6.28f
-                val speed = 0.14f + Random.nextFloat() * 0.34f
-                particles.add(
-                    BloodParticle(
-                        x = enemy.x,
-                        y = enemy.y - 0.03f,
-                        vx = kotlin.math.cos(angle) * speed + 0.06f,
-                        vy = kotlin.math.sin(angle) * speed - 0.18f,
-                        radiusDp = 2.6f + Random.nextFloat() * 4.2f,
-                        life = 0.48f + Random.nextFloat() * 0.25f,
-                        maxLife = 0.72f,
-                        isDarkDrop = Random.nextBoolean()
-                    )
-                )
-            }
+        val shake = when {
+            tool == WeaponType.RAIL_RIFLE -> 11f
+            killCount > 0 -> 7f
+            hitCount > 0 -> 4f
+            else -> 0f
+        }
 
-            // Ground blood splatter decal
-            decals.add(
-                GroundBloodDecal(
-                    x = enemy.x + (Random.nextFloat() - 0.5f) * 0.04f,
-                    y = (enemy.y + 0.055f).coerceAtMost(0.95f),
-                    radiusDp = if (remainingHp == 0) 15f else 9f,
-                    stretchX = 1.4f + Random.nextFloat() * 0.6f,
-                    life = 6.0f,
-                    maxLife = 6.0f
-                )
+        _worldState.update {
+            it.copy(
+                playerFacingAngle = facingAngle,
+                enemies = enemies,
+                bloodParticles = particles.takeLast(180),
+                groundDecals = decals.takeLast(85),
+                damageTexts = dmgTexts.takeLast(28),
+                slashEffects = slashes.takeLast(8),
+                comboCount = combo,
+                comboTimer = comboTimer,
+                screenShake = maxOf(it.screenShake, shake),
+                sessionStats = stats
             )
-            if (decals.size > 65) decals.removeAt(0)
+        }
+    }
 
-            dmgTexts.add(
-                FloatingDamageText(
-                    id = nextDamageTextId++,
+    private fun applyHitToEnemyIndex(
+        idx: Int,
+        damage: Int,
+        knockVx: Float,
+        knockVy: Float,
+        enemies: MutableList<ActiveEnemy>,
+        particles: MutableList<BloodParticle>,
+        decals: MutableList<GroundBloodDecal>,
+        dmgTexts: MutableList<FloatingDamageText>,
+        isCritForced: Boolean,
+        onDone: (SandboxSessionStats, Int, Int) -> Unit
+    ) {
+        val state = _worldState.value
+        var stats = state.sessionStats
+        var combo = state.comboCount
+        val e = enemies[idx]
+        val killed = applySingleHit(idx, damage, isCritForced, knockVx, knockVy, enemies, particles, decals, dmgTexts)
+        if (killed) {
+            combo++
+            stats = recordKillInStats(stats, e.type, combo)
+        }
+        _worldState.update {
+            it.copy(
+                bloodParticles = particles.takeLast(180),
+                groundDecals = decals.takeLast(85),
+                damageTexts = dmgTexts.takeLast(28),
+                comboCount = combo,
+                comboTimer = if (killed) 2.8f else it.comboTimer
+            )
+        }
+        onDone(stats, 1, if (killed) 1 else 0)
+    }
+
+    private fun applySingleHit(
+        idx: Int,
+        dmg: Int,
+        isCrit: Boolean,
+        kvx: Float,
+        kvy: Float,
+        enemies: MutableList<ActiveEnemy>,
+        particles: MutableList<BloodParticle>,
+        decals: MutableList<GroundBloodDecal>,
+        dmgTexts: MutableList<FloatingDamageText>
+    ): Boolean {
+        val enemy = enemies[idx]
+        val remainingHp = (enemy.currentHp - dmg).coerceAtLeast(0)
+
+        // Blood burst
+        val count = if (remainingHp == 0) 20 else 11
+        repeat(count) {
+            val angle = Random.nextFloat() * 6.28f
+            val speed = 110f + Random.nextFloat() * 280f
+            particles.add(
+                BloodParticle(
                     x = enemy.x,
-                    y = enemy.y - 0.11f,
-                    text = if (isCrit) "CRIT -$dmg" else "-$dmg",
-                    isCritical = isCrit,
-                    life = 0.75f,
-                    maxLife = 0.75f
+                    y = enemy.y - 12f,
+                    vx = cos(angle) * speed + kvx * 0.25f,
+                    vy = sin(angle) * speed - 130f,
+                    radius = 3.5f + Random.nextFloat() * 5.5f,
+                    life = 0.50f + Random.nextFloat() * 0.25f,
+                    maxLife = 0.75f,
+                    isDarkDrop = Random.nextBoolean()
                 )
             )
-
-            if (remainingHp <= 0) {
-                anyKill = true
-                combo += 1
-                comboTimer = 2.5f
-                val comboBonus = (combo - 1).coerceAtMost(6) * 2
-                val earned = enemy.type.coinReward + comboBonus
-                stats = stats.copy(
-                    stageKills = stats.stageKills + 1,
-                    coinsEarned = stats.coinsEarned + earned,
-                    maxCombo = maxOf(stats.maxCombo, combo),
-                    killsWin95 = stats.killsWin95 + if (enemy.type == EnemyType.WIN_95) 1 else 0,
-                    killsWinXp = stats.killsWinXp + if (enemy.type == EnemyType.WIN_XP) 1 else 0,
-                    killsWin7 = stats.killsWin7 + if (enemy.type == EnemyType.WIN_7) 1 else 0,
-                    killsWin11 = stats.killsWin11 + if (enemy.type == EnemyType.WIN_11) 1 else 0,
-                    killsStickman = stats.killsStickman + if (enemy.type == EnemyType.STICKMAN) 1 else 0,
-                    killsBoss = stats.killsBoss + if (enemy.type == EnemyType.BSOD_BOSS) 1 else 0
-                )
-                enemies[idx] = enemy.copy(
-                    currentHp = 0,
-                    hitFlashTimer = 0.18f,
-                    statusPopupTimer = 0.75f,
-                    lastDamageTaken = dmg,
-                    bloodMarkCount = (enemy.bloodMarkCount + 3).coerceAtMost(8),
-                    isDying = true,
-                    deathTimer = 0.35f
-                )
-            } else {
-                enemies[idx] = enemy.copy(
-                    currentHp = remainingHp,
-                    hitFlashTimer = 0.14f,
-                    knockbackVelocityX = if (weapon == WeaponType.SHOTGUN || weapon == WeaponType.BLAST_LAUNCHER) 0.36f else 0.16f,
-                    statusPopupTimer = 2.8f,
-                    lastDamageTaken = dmg,
-                    bloodMarkCount = (enemy.bloodMarkCount + 1).coerceAtMost(6)
-                )
-            }
         }
 
-        if (anyKill) {
-            soundEngine.playKill()
-        } else if (anyHit) {
-            soundEngine.playBloodHit()
-        }
-
-        val shakeKick = when (weapon) {
-            WeaponType.BLAST_LAUNCHER -> 12f
-            WeaponType.SHOTGUN -> 7f
-            WeaponType.RAIL_RIFLE -> 6f
-            else -> 2.5f
-        }
-
-        _arenaState.value = state.copy(
-            enemies = enemies,
-            bloodParticles = particles.takeLast(140),
-            groundDecals = decals,
-            damageTexts = dmgTexts.takeLast(24),
-            tracers = tracers.takeLast(12),
-            ammoInMag = newAmmo,
-            isReloading = shouldAutoReload,
-            reloadProgress = 0f,
-            comboCount = combo,
-            comboTimer = comboTimer,
-            screenShake = shakeKick,
-            muzzleFlashTimer = 0.06f,
-            sessionStats = stats
-        )
-    }
-
-    private fun commitStageVictoryToCloud(
-        progress: PlayerProgress,
-        stage: StageConfig,
-        stats: StageSessionStats
-    ) {
-        val nextUnlocked = maxOf(
-            progress.highestUnlockedStage,
-            (stage.stageNumber + 1).coerceAtMost(6).toLong()
-        )
-        val updatedStars = progress.stageStars.toMutableMap()
-        val prevStars = (updatedStars[stage.stageKey] as? Number)?.toInt() ?: 0
-        if (stats.starsEarned > prevStars) {
-            updatedStars[stage.stageKey] = stats.starsEarned.toLong()
-        }
-        viewModelScope.launch {
-            progressSource.commitStageResult(
-                coins = progress.coins + stats.coinsEarned,
-                highestUnlockedStage = nextUnlocked,
-                totalKills = progress.totalKills + stats.stageKills,
-                killsWin95 = progress.killsWin95 + stats.killsWin95,
-                killsWinXp = progress.killsWinXp + stats.killsWinXp,
-                killsWin7 = progress.killsWin7 + stats.killsWin7,
-                killsWin11 = progress.killsWin11 + stats.killsWin11,
-                killsStickman = progress.killsStickman + stats.killsStickman,
-                killsBoss = progress.killsBoss + stats.killsBoss,
-                stageStars = updatedStars
+        // Pavement splatter decal
+        decals.add(
+            GroundBloodDecal(
+                x = enemy.x + (Random.nextFloat() - 0.5f) * 28f,
+                y = enemy.y + 34f * enemy.type.scaleFactor,
+                radius = if (remainingHp == 0) 24f else 14f,
+                stretchX = 1.45f + Random.nextFloat() * 0.55f,
+                life = 10f,
+                maxLife = 10f
             )
+        )
+
+        dmgTexts.add(
+            FloatingDamageText(
+                id = nextDamageTextId++,
+                x = enemy.x,
+                y = enemy.y - 54f * enemy.type.scaleFactor,
+                text = if (isCrit) "CRIT -$dmg" else "-$dmg",
+                isCritical = isCrit,
+                life = 0.80f,
+                maxLife = 0.80f
+            )
+        )
+
+        return if (remainingHp <= 0) {
+            enemies[idx] = enemy.copy(
+                currentHp = 0,
+                vx = kvx,
+                vy = kvy,
+                hitFlashTimer = 0.18f,
+                statusPopupTimer = 0.85f,
+                bloodMarkCount = (enemy.bloodMarkCount + 3).coerceAtMost(8),
+                isGrabbed = false,
+                isDying = true,
+                deathTimer = 0.42f
+            )
+            true
+        } else {
+            enemies[idx] = enemy.copy(
+                currentHp = remainingHp,
+                vx = kvx,
+                vy = kvy,
+                provoked = true,
+                hitFlashTimer = 0.15f,
+                statusPopupTimer = 3.0f,
+                bloodMarkCount = (enemy.bloodMarkCount + 1).coerceAtMost(6)
+            )
+            false
         }
     }
 
-    private fun commitPartialKillsToCloud(
-        progress: PlayerProgress,
-        stats: StageSessionStats
-    ) {
-        if (stats.stageKills <= 0 && stats.coinsEarned <= 0) return
+    private fun recordKillInStats(
+        current: SandboxSessionStats,
+        type: EnemyType,
+        combo: Int
+    ): SandboxSessionStats {
+        val bonus = (combo - 1).coerceAtMost(6) * 2
+        val earned = type.coinReward + bonus
+        pendingKillsTotal += 1
+        pendingCoins += earned
+        if (_activeRoom.value != null) {
+            pendingRoomSharedKills += 1L
+        }
+        _unflushedKills.value = pendingKillsTotal
+        _unflushedCoins.value = pendingCoins
+        when (type) {
+            EnemyType.WIN_95 -> pendingWin95++
+            EnemyType.WIN_XP -> pendingWinXp++
+            EnemyType.WIN_7 -> pendingWin7++
+            EnemyType.WIN_11 -> pendingWin11++
+            EnemyType.STICKMAN -> pendingStickman++
+            EnemyType.BSOD_BOSS -> pendingBoss++
+        }
+        if (pendingKillsTotal >= 3) {
+            flushPendingProgress()
+        }
+        return current.copy(
+            sessionKills = current.sessionKills + 1,
+            sessionCoins = current.sessionCoins + earned,
+            maxCombo = maxOf(current.maxCombo, combo),
+            killsWin95 = current.killsWin95 + if (type == EnemyType.WIN_95) 1 else 0,
+            killsWinXp = current.killsWinXp + if (type == EnemyType.WIN_XP) 1 else 0,
+            killsWin7 = current.killsWin7 + if (type == EnemyType.WIN_7) 1 else 0,
+            killsWin11 = current.killsWin11 + if (type == EnemyType.WIN_11) 1 else 0,
+            killsStickman = current.killsStickman + if (type == EnemyType.STICKMAN) 1 else 0,
+            killsBoss = current.killsBoss + if (type == EnemyType.BSOD_BOSS) 1 else 0
+        )
+    }
+
+    fun flushPendingProgress() {
+        if (pendingKillsTotal == 0 && pendingCoins == 0) return
+        val progress = currentProgressOrDefault()
+        val dKills = pendingKillsTotal
+        val dCoins = pendingCoins
+        val d95 = pendingWin95
+        val dXp = pendingWinXp
+        val d7 = pendingWin7
+        val d11 = pendingWin11
+        val dStick = pendingStickman
+        val dBoss = pendingBoss
+
+        pendingKillsTotal = 0
+        pendingCoins = 0
+        _unflushedKills.value = 0
+        _unflushedCoins.value = 0
+        pendingWin95 = 0
+        pendingWinXp = 0
+        pendingWin7 = 0
+        pendingWin11 = 0
+        pendingStickman = 0
+        pendingBoss = 0
+
         viewModelScope.launch {
             progressSource.commitStageResult(
-                coins = progress.coins + stats.coinsEarned,
+                coins = progress.coins + dCoins,
                 highestUnlockedStage = progress.highestUnlockedStage,
-                totalKills = progress.totalKills + stats.stageKills,
-                killsWin95 = progress.killsWin95 + stats.killsWin95,
-                killsWinXp = progress.killsWinXp + stats.killsWinXp,
-                killsWin7 = progress.killsWin7 + stats.killsWin7,
-                killsWin11 = progress.killsWin11 + stats.killsWin11,
-                killsStickman = progress.killsStickman + stats.killsStickman,
-                killsBoss = progress.killsBoss + stats.killsBoss,
+                totalKills = progress.totalKills + dKills,
+                killsWin95 = progress.killsWin95 + d95,
+                killsWinXp = progress.killsWinXp + dXp,
+                killsWin7 = progress.killsWin7 + d7,
+                killsWin11 = progress.killsWin11 + d11,
+                killsStickman = progress.killsStickman + dStick,
+                killsBoss = progress.killsBoss + dBoss,
                 stageStars = progress.stageStars
             )
         }
+    }
+
+    private fun startSimulationLoop() {
+        loopJob?.cancel()
+        loopJob = viewModelScope.launch {
+            var prev = System.nanoTime()
+            while (isActive) {
+                delay(16L)
+                val now = System.nanoTime()
+                val dt = ((now - prev) / 1_000_000_000f).coerceIn(0.005f, 0.05f)
+                prev = now
+                tickWorld(dt)
+            }
+        }
+    }
+
+    private fun tickWorld(dt: Float) {
+        val s = _worldState.value
+        if (s.isPaused) return
+
+        // 1. Player movement & dash physics
+        var pVx = s.playerVx
+        var pVy = s.playerVy
+        var dashTimer = (s.dashActiveTimer - dt).coerceAtLeast(0f)
+        val dashCd = (s.dashCooldown - dt).coerceAtLeast(0f)
+        val inputMag = hypot(moveInputX, moveInputY)
+        var facing = s.playerFacingAngle
+        var animPhase = s.playerAnimPhase
+
+        if (dashTimer <= 0f) {
+            val moveSpeed = 370f
+            pVx = moveInputX * moveSpeed
+            pVy = moveInputY * moveSpeed
+            if (inputMag > 0.12f) {
+                facing = atan2(moveInputY, moveInputX)
+                animPhase += dt * (10f + inputMag * 5f)
+            }
+        } else {
+            animPhase += dt * 18f
+        }
+
+        val nextPx = (s.playerX + pVx * dt).coerceIn(60f, s.worldWidth - 60f)
+        val nextPy = (s.playerY + pVy * dt).coerceIn(s.walkableMinY, s.worldHeight - 60f)
+
+        // Passive player HP regeneration in sandbox so exploration never ends abruptly
+        var playerHp = s.playerHp
+        if (playerHp <= 0) {
+            playerHp = s.playerMaxHp
+        }
+
+        // 2. Ambient open-world population
+        val enemies = s.enemies.toMutableList()
+        autoSpawnTimerSec += dt
+        if (s.autoPopulate && autoSpawnTimerSec >= 1.8f && enemies.count { !it.isDying } < 14) {
+            autoSpawnTimerSec = 0f
+            val pool = listOf(
+                EnemyType.STICKMAN,
+                EnemyType.STICKMAN,
+                EnemyType.WIN_95,
+                EnemyType.WIN_XP,
+                EnemyType.WIN_7,
+                EnemyType.WIN_11
+            )
+            val chosen = pool[Random.nextInt(pool.size)]
+            val angle = Random.nextFloat() * 6.28f
+            val dist = 380f + Random.nextFloat() * 440f
+            val sx = (nextPx + cos(angle) * dist).coerceIn(110f, s.worldWidth - 110f)
+            val sy = (nextPy + sin(angle) * dist).coerceIn(s.walkableMinY, s.worldHeight - 75f)
+            enemies.add(createEnemy(chosen, sx, sy))
+        }
+
+        val particles = s.bloodParticles.toMutableList()
+        val decals = s.groundDecals.toMutableList()
+        val dmgTexts = s.damageTexts.toMutableList()
+        val slashes = s.slashEffects.toMutableList()
+
+        // 3. Process bombs
+        val activeBombs = mutableListOf<WorldBomb>()
+        for (bomb in s.bombs) {
+            val nf = bomb.fuseRemaining - dt
+            if (nf <= 0f) {
+                soundEngine.playWeaponFire(WeaponType.BLAST_LAUNCHER)
+                slashes.add(
+                    MeleeSlashEffect(
+                        x = bomb.x,
+                        y = bomb.y,
+                        angleRad = 0f,
+                        radius = bomb.blastRadius,
+                        arcDegrees = 360f,
+                        weapon = WeaponType.BLAST_LAUNCHER,
+                        life = 0.25f,
+                        maxLife = 0.25f
+                    )
+                )
+                for (i in enemies.indices) {
+                    val e = enemies[i]
+                    if (e.isDying) continue
+                    val dist = hypot(e.x - bomb.x, e.y - bomb.y)
+                    if (dist <= bomb.blastRadius) {
+                        val falloff = (1f - (dist / bomb.blastRadius) * 0.45f).coerceIn(0.4f, 1f)
+                        val dmg = (bomb.damage * falloff).toInt()
+                        val d = dist.coerceAtLeast(1f)
+                        val kvx = ((e.x - bomb.x) / d) * 780f
+                        val kvy = ((e.y - bomb.y) / d) * 780f
+                        val killed = applySingleHit(i, dmg, true, kvx, kvy, enemies, particles, decals, dmgTexts)
+                        if (killed) {
+                            val newCombo = s.comboCount + 1
+                            _worldState.update {
+                                it.copy(
+                                    comboCount = newCombo,
+                                    comboTimer = 2.8f,
+                                    sessionStats = recordKillInStats(it.sessionStats, e.type, newCombo)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                activeBombs.add(bomb.copy(fuseRemaining = nf))
+            }
+        }
+
+        // 4. Update all enemies (AI + Gravity Grab + Chaos FFA brawling!)
+        val updatedEnemies = mutableListOf<ActiveEnemy>()
+        var grabbedStillAlive = false
+        for (i in enemies.indices) {
+            val e = enemies[i]
+            if (e.isDying) {
+                val nd = e.deathTimer - dt
+                if (nd > 0f) {
+                    updatedEnemies.add(
+                        e.copy(
+                            x = (e.x + e.vx * dt).coerceIn(60f, s.worldWidth - 60f),
+                            y = (e.y + e.vy * dt).coerceIn(s.walkableMinY, s.worldHeight - 60f),
+                            vx = e.vx * 0.88f,
+                            vy = e.vy * 0.88f,
+                            deathTimer = nd
+                        )
+                    )
+                }
+                continue
+            }
+
+            if (e.isGrabbed && s.grabbedEnemyId == e.instanceId) {
+                grabbedStillAlive = true
+                val holdX = (nextPx + cos(facing) * 85f).coerceIn(60f, s.worldWidth - 60f)
+                val holdY = (nextPy + sin(facing) * 85f - 14f).coerceIn(s.walkableMinY, s.worldHeight - 60f)
+                updatedEnemies.add(
+                    e.copy(
+                        x = holdX,
+                        y = holdY,
+                        vx = 0f,
+                        vy = 0f,
+                        animPhase = e.animPhase + dt * 16f,
+                        statusPopupTimer = 2.0f
+                    )
+                )
+                continue
+            }
+
+            var nvx = e.vx * 0.86f
+            var nvy = e.vy * 0.86f
+            var wTimer = e.wanderTimer - dt
+            var wDirX = e.wanderDirX
+            var wDirY = e.wanderDirY
+            var atkCd = (e.attackCooldown - dt).coerceAtLeast(0f)
+
+            val distToPlayer = hypot(nextPx - e.x, nextPy - e.y)
+            var desiredVx = 0f
+            var desiredVy = 0f
+
+            when (s.aiMode) {
+                WorldAiMode.FREE_ROAM -> {
+                    if (e.provoked && distToPlayer < 480f) {
+                        val d = distToPlayer.coerceAtLeast(1f)
+                        desiredVx = ((nextPx - e.x) / d) * e.type.speedUnitsPerSec
+                        desiredVy = ((nextPy - e.y) / d) * e.type.speedUnitsPerSec
+                    } else {
+                        if (wTimer <= 0f) {
+                            wTimer = 1.5f + Random.nextFloat() * 2.5f
+                            val ang = Random.nextFloat() * 6.28f
+                            wDirX = cos(ang)
+                            wDirY = sin(ang)
+                        }
+                        desiredVx = wDirX * e.type.speedUnitsPerSec * 0.45f
+                        desiredVy = wDirY * e.type.speedUnitsPerSec * 0.45f
+                    }
+                }
+
+                WorldAiMode.HOSTILE -> {
+                    if (distToPlayer < 650f || e.provoked) {
+                        val d = distToPlayer.coerceAtLeast(1f)
+                        desiredVx = ((nextPx - e.x) / d) * e.type.speedUnitsPerSec
+                        desiredVy = ((nextPy - e.y) / d) * e.type.speedUnitsPerSec
+                        if (distToPlayer < 62f && atkCd <= 0f) {
+                            atkCd = 1.05f
+                            playerHp = (playerHp - e.type.attackDamage).coerceAtLeast(0)
+                        }
+                    } else {
+                        if (wTimer <= 0f) {
+                            wTimer = 1.8f + Random.nextFloat() * 2.0f
+                            val ang = Random.nextFloat() * 6.28f
+                            wDirX = cos(ang)
+                            wDirY = sin(ang)
+                        }
+                        desiredVx = wDirX * e.type.speedUnitsPerSec * 0.5f
+                        desiredVy = wDirY * e.type.speedUnitsPerSec * 0.5f
+                    }
+                }
+
+                WorldAiMode.CHAOS_FFA -> {
+                    // Find closest enemy of a different type OR player if close
+                    var targetEnemyIdx = -1
+                    var bestDist = 420f
+                    for (j in enemies.indices) {
+                        if (i == j) continue
+                        val other = enemies[j]
+                        if (other.isDying || other.type == e.type) continue
+                        val d = hypot(other.x - e.x, other.y - e.y)
+                        if (d < bestDist) {
+                            bestDist = d
+                            targetEnemyIdx = j
+                        }
+                    }
+                    if (targetEnemyIdx >= 0 && (bestDist < distToPlayer || distToPlayer > 280f)) {
+                        val foe = enemies[targetEnemyIdx]
+                        val d = bestDist.coerceAtLeast(1f)
+                        desiredVx = ((foe.x - e.x) / d) * e.type.speedUnitsPerSec
+                        desiredVy = ((foe.y - e.y) / d) * e.type.speedUnitsPerSec
+                        if (bestDist < 58f && atkCd <= 0f) {
+                            atkCd = 0.95f
+                            val killedFoe = applySingleHit(
+                                idx = targetEnemyIdx,
+                                dmg = e.type.attackDamage + 8,
+                                isCrit = false,
+                                kvx = ((foe.x - e.x) / d) * 260f,
+                                kvy = ((foe.y - e.y) / d) * 260f,
+                                enemies = enemies,
+                                particles = particles,
+                                decals = decals,
+                                dmgTexts = dmgTexts
+                            )
+                            if (killedFoe) {
+                                val c = _worldState.value.comboCount + 1
+                                _worldState.update {
+                                    it.copy(
+                                        comboCount = c,
+                                        comboTimer = 2.8f,
+                                        sessionStats = recordKillInStats(it.sessionStats, foe.type, c)
+                                    )
+                                }
+                            }
+                        }
+                    } else if (distToPlayer < 480f || e.provoked) {
+                        val d = distToPlayer.coerceAtLeast(1f)
+                        desiredVx = ((nextPx - e.x) / d) * e.type.speedUnitsPerSec
+                        desiredVy = ((nextPy - e.y) / d) * e.type.speedUnitsPerSec
+                        if (distToPlayer < 62f && atkCd <= 0f) {
+                            atkCd = 1.15f
+                            playerHp = (playerHp - e.type.attackDamage).coerceAtLeast(0)
+                        }
+                    } else {
+                        if (wTimer <= 0f) {
+                            wTimer = 1.5f + Random.nextFloat() * 2.0f
+                            val ang = Random.nextFloat() * 6.28f
+                            wDirX = cos(ang)
+                            wDirY = sin(ang)
+                        }
+                        desiredVx = wDirX * e.type.speedUnitsPerSec * 0.5f
+                        desiredVy = wDirY * e.type.speedUnitsPerSec * 0.5f
+                    }
+                }
+            }
+
+            if (hypot(nvx, nvy) < 25f) {
+                nvx = 0f
+                nvy = 0f
+            }
+
+            val totalVx = desiredVx + nvx
+            val totalVy = desiredVy + nvy
+            val nx = (e.x + totalVx * dt).coerceIn(70f, s.worldWidth - 70f)
+            val ny = (e.y + totalVy * dt).coerceIn(s.walkableMinY, s.worldHeight - 65f)
+
+            updatedEnemies.add(
+                e.copy(
+                    x = nx,
+                    y = ny,
+                    vx = nvx,
+                    vy = nvy,
+                    wanderDirX = wDirX,
+                    wanderDirY = wDirY,
+                    wanderTimer = wTimer,
+                    attackCooldown = atkCd,
+                    animPhase = e.animPhase + dt * (6f + hypot(totalVx, totalVy) * 0.03f),
+                    hitFlashTimer = (e.hitFlashTimer - dt).coerceAtLeast(0f),
+                    statusPopupTimer = (e.statusPopupTimer - dt).coerceAtLeast(0f)
+                )
+            )
+        }
+
+        // Update particles, decals, damage texts, slash arcs
+        val updatedParticles = particles.mapNotNull { p ->
+            val nl = p.life - dt
+            if (nl <= 0f) null
+            else p.copy(x = p.x + p.vx * dt, y = p.y + p.vy * dt, vy = p.vy + 420f * dt, life = nl)
+        }
+        val updatedDecals = decals.mapNotNull { d ->
+            val nl = d.life - dt
+            if (nl <= 0f) null else d.copy(life = nl)
+        }
+        val updatedDmgTexts = dmgTexts.mapNotNull { t ->
+            val nl = t.life - dt
+            if (nl <= 0f) null else t.copy(y = t.y - 45f * dt, life = nl)
+        }
+        val updatedSlashes = slashes.mapNotNull { sl ->
+            val nl = sl.life - dt
+            if (nl <= 0f) null else sl.copy(life = nl)
+        }
+
+        val latest = _worldState.value
+        val nextComboTimer = (latest.comboTimer - dt).coerceAtLeast(0f)
+        val nextComboCount = if (nextComboTimer <= 0f) 0 else latest.comboCount
+        val nextShake = (latest.screenShake - dt * 32f).coerceAtLeast(0f)
+
+        _worldState.value = latest.copy(
+            playerX = nextPx,
+            playerY = nextPy,
+            playerVx = pVx,
+            playerVy = pVy,
+            playerFacingAngle = facing,
+            playerAnimPhase = animPhase,
+            playerHp = playerHp,
+            dashCooldown = dashCd,
+            dashActiveTimer = dashTimer,
+            grabbedEnemyId = if (grabbedStillAlive) latest.grabbedEnemyId else null,
+            enemies = updatedEnemies,
+            bombs = activeBombs,
+            bloodParticles = updatedParticles,
+            groundDecals = updatedDecals,
+            damageTexts = updatedDmgTexts,
+            slashEffects = updatedSlashes,
+            comboCount = nextComboCount,
+            comboTimer = nextComboTimer,
+            screenShake = nextShake
+        )
+    }
+
+    private fun createInitialWorldState(): SandboxWorldState {
+        val props = buildList {
+            // Park benches, crates, and lamps grounded on the unified park & plaza
+            for (x in 320..2900 step 430) {
+                add(WorldProp(x.toFloat(), 440f, PropKind.LAMP))
+                add(WorldProp(x.toFloat() + 140f, 920f, PropKind.LAMP))
+            }
+            add(WorldProp(580f, 590f, PropKind.BENCH))
+            add(WorldProp(1120f, 820f, PropKind.BENCH))
+            add(WorldProp(1600f, 640f, PropKind.FOUNTAIN_PILLAR))
+            add(WorldProp(2180f, 790f, PropKind.BENCH))
+            add(WorldProp(2740f, 610f, PropKind.CRATE))
+            add(WorldProp(840f, 940f, PropKind.CRATE))
+            add(WorldProp(1940f, 490f, PropKind.CRATE))
+        }
+
+        val starterRoster = listOf(
+            EnemyType.WIN_95,
+            EnemyType.WIN_XP,
+            EnemyType.WIN_7,
+            EnemyType.WIN_11,
+            EnemyType.STICKMAN,
+            EnemyType.STICKMAN,
+            EnemyType.WIN_95,
+            EnemyType.WIN_XP,
+            EnemyType.WIN_7,
+            EnemyType.WIN_11,
+            EnemyType.STICKMAN,
+            EnemyType.STICKMAN
+        )
+        val initialEnemies = starterRoster.map { type ->
+            val sx = Random.nextFloat() * 2500f + 350f
+            val sy = Random.nextFloat() * 540f + 430f
+            createEnemy(type, sx, sy)
+        }
+
+        return SandboxWorldState(
+            enemies = initialEnemies,
+            props = props
+        )
+    }
+
+    private fun createEnemy(type: EnemyType, x: Float, y: Float): ActiveEnemy {
+        return ActiveEnemy(
+            instanceId = nextEntityId++,
+            type = type,
+            x = x,
+            y = y,
+            wanderDirX = if (Random.nextBoolean()) 1f else -1f,
+            wanderDirY = (Random.nextFloat() - 0.5f),
+            wanderTimer = 1f + Random.nextFloat() * 2f,
+            maxHp = type.baseHp,
+            currentHp = type.baseHp,
+            animPhase = Random.nextFloat() * 6.28f
+        )
+    }
+
+    private fun normalizeAngle(angle: Float): Float {
+        var a = angle
+        while (a > PI) a -= (2.0 * PI).toFloat()
+        while (a < -PI) a += (2.0 * PI).toFloat()
+        return a
     }
 
     private fun currentProgressOrDefault(): PlayerProgress {
@@ -749,13 +1413,16 @@ class GameEngineViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        stopGameLoop()
+        flushPendingProgress()
+        leaveMultiplayerRoom()
+        publicRoomsJob?.cancel()
+        loopJob?.cancel()
     }
 
     enum class WeaponStat(val label: String) {
         DAMAGE("Damage"),
-        FIRE_RATE("Fire Rate"),
-        CAPACITY("Mag Size")
+        FIRE_RATE("Attack Speed"),
+        CAPACITY("Reach / Radius")
     }
 
     private companion object {

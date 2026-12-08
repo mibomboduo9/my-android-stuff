@@ -2,7 +2,7 @@
   "entities": {
     "PlayerProgress": {
       "title": "PlayerProgress",
-      "description": "Authenticated player campaign progress, weapon shop inventory, upgrade tiers, and defeated enemy tallies.",
+      "description": "Authenticated player sandbox progress, tool shop inventory, upgrade tiers, and defeated enemy tallies.",
       "type": "object",
       "properties": {
         "userId": {
@@ -11,11 +11,11 @@
         },
         "coins": {
           "type": "integer",
-          "description": "Currency earned by defeating enemies and clearing stages."
+          "description": "Currency earned by defeating enemies."
         },
         "highestUnlockedStage": {
           "type": "integer",
-          "description": "Highest unlocked stage index (1 to 6)."
+          "description": "Legacy progression tier (1 to 6)."
         },
         "totalKills": {
           "type": "integer",
@@ -48,27 +48,27 @@
         "equippedWeaponId": {
           "type": "string",
           "enum": ["pistol", "dual_smg", "shotgun", "rail_rifle", "blast_launcher"],
-          "description": "Currently equipped weapon ID."
+          "description": "Currently equipped sandbox tool ID."
         },
         "unlockedWeapons": {
           "type": "array",
-          "description": "Unlocked weapon IDs owned by the player (max 5)."
+          "description": "Unlocked sandbox tool IDs owned by the player (max 5)."
         },
         "weaponDamageLevels": {
           "type": "object",
-          "description": "Damage upgrade tier (1-5) keyed by weapon ID."
+          "description": "Damage upgrade tier (1-5) keyed by tool ID."
         },
         "weaponFireRateLevels": {
           "type": "object",
-          "description": "Fire rate upgrade tier (1-5) keyed by weapon ID."
+          "description": "Attack speed upgrade tier (1-5) keyed by tool ID."
         },
         "weaponCapacityLevels": {
           "type": "object",
-          "description": "Magazine capacity upgrade tier (1-5) keyed by weapon ID."
+          "description": "Reach/radius upgrade tier (1-5) keyed by tool ID."
         },
         "stageStars": {
           "type": "object",
-          "description": "Best star rating (1-3) keyed by stage_1..stage_6."
+          "description": "Legacy map retained for schema compatibility."
         },
         "createdAt": {
           "type": "string",
@@ -101,6 +101,78 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "MultiplayerRoom": {
+      "title": "MultiplayerRoom",
+      "description": "Real-time Co-Op Open-World Sandbox room syncing up to 6 players, shared kills, AI mode, and enemy spawns.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "Unique 4-12 character alphanumeric room code matching document ID."
+        },
+        "hostUserId": {
+          "type": "string",
+          "description": "UID of the authenticated user who created the room."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Short non-PII display nickname for the host."
+        },
+        "publicRoom": {
+          "type": "boolean",
+          "description": "Whether the room appears in public open-room listings."
+        },
+        "roomStatus": {
+          "type": "string",
+          "enum": ["open", "closed"],
+          "description": "Room lifecycle state; closed rooms cannot be updated."
+        },
+        "aiMode": {
+          "type": "string",
+          "enum": ["CHAOS_FFA", "HOSTILE", "FREE_ROAM"],
+          "description": "Shared sandbox AI behavior mode."
+        },
+        "sharedKills": {
+          "type": "integer",
+          "description": "Total co-op defeated enemies tally in this room."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Active member UIDs in the room (1 to 6)."
+        },
+        "players": {
+          "type": "object",
+          "description": "Map keyed by member UID containing live position, facing, tool, HP, and kill count."
+        },
+        "latestSpawn": {
+          "type": "object",
+          "description": "Optional latest enemy spawn broadcast from a room member."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUserId",
+        "hostName",
+        "publicRoom",
+        "roomStatus",
+        "aiMode",
+        "sharedKills",
+        "memberUids",
+        "players",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -108,7 +180,13 @@
       "schema": {
         "$ref": "#/entities/PlayerProgress"
       },
-      "description": "Per-user Plaza Blitz campaign progress, kill tallies, and weapon shop state."
+      "description": "Per-user Plaza Blitz progress, kill tallies, and tool shop state."
+    },
+    "/rooms/{roomId}": {
+      "schema": {
+        "$ref": "#/entities/MultiplayerRoom"
+      },
+      "description": "Live multiplayer co-op open-world sandbox rooms."
     }
   }
 }

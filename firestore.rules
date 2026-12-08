@@ -78,6 +78,45 @@ service cloud.firestore {
              isValidStageStarsMap(data.stageStars);
     }
 
+    function isValidRoomPlayerEntry(entry) {
+      return entry is map &&
+             entry.keys().hasAll(['name', 'x', 'y', 'facingAngle', 'toolId', 'hp', 'sessionKills']) &&
+             entry.keys().hasOnly(['name', 'x', 'y', 'facingAngle', 'toolId', 'hp', 'sessionKills']) &&
+             entry.name is string && entry.name.size() >= 1 && entry.name.size() <= 32 &&
+             entry.x is number && entry.x >= 0 && entry.x <= 4000 &&
+             entry.y is number && entry.y >= 0 && entry.y <= 2000 &&
+             entry.facingAngle is number &&
+             isValidWeaponId(entry.toolId) &&
+             entry.hp is int && entry.hp >= 0 && entry.hp <= 200 &&
+             entry.sessionKills is int && entry.sessionKills >= 0 && entry.sessionKills <= 10000000;
+    }
+
+    function isValidSpawnEvent(s) {
+      return s is map &&
+             s.keys().hasAll(['seq', 'typeId', 'count', 'x', 'y', 'byUid']) &&
+             s.keys().hasOnly(['seq', 'typeId', 'count', 'x', 'y', 'byUid']) &&
+             s.seq is int && s.seq >= 1 &&
+             s.typeId is string && s.typeId.size() >= 1 && s.typeId.size() <= 32 &&
+             s.count is int && s.count >= 1 && s.count <= 10 &&
+             s.x is number && s.x >= 0 && s.x <= 4000 &&
+             s.y is number && s.y >= 0 && s.y <= 2000 &&
+             s.byUid is string && s.byUid.size() >= 1 && s.byUid.size() <= 128;
+    }
+
+    function isValidMultiplayerRoom(data) {
+      return data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 12 &&
+             data.hostUserId is string && data.hostUserId.size() >= 1 && data.hostUserId.size() <= 128 &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 32 &&
+             data.publicRoom is bool &&
+             data.roomStatus in ['open', 'closed'] &&
+             data.aiMode in ['CHAOS_FFA', 'HOSTILE', 'FREE_ROAM'] &&
+             data.sharedKills is int && data.sharedKills >= 0 && data.sharedKills <= 100000000 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 6 &&
+             data.memberUids[0] is string &&
+             data.players is map && data.players.size() >= 1 && data.players.size() <= 6 &&
+             (!('latestSpawn' in data) || isValidSpawnEvent(data.latestSpawn));
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
       allow list: if isSignedIn() && request.auth.uid == userId;
@@ -132,6 +171,97 @@ service cloud.firestore {
                        );
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function canUpdateRoom(diffKeys) {
+      let uid = request.auth.uid;
+      return (
+        // Action 1: Join open room
+        (
+          diffKeys.hasOnly(['memberUids', 'players', 'updatedAt']) &&
+          !(uid in existing().memberUids) &&
+          uid in incoming().memberUids &&
+          incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+          incoming().memberUids.hasAll(existing().memberUids) &&
+          uid in incoming().players &&
+          incoming().players.diff(existing().players).affectedKeys().hasOnly([uid]) &&
+          isValidRoomPlayerEntry(incoming().players[uid])
+        ) ||
+        // Action 2: Leave open room (non-host)
+        (
+          diffKeys.hasOnly(['memberUids', 'players', 'updatedAt']) &&
+          uid in existing().memberUids &&
+          uid != existing().hostUserId &&
+          !(uid in incoming().memberUids) &&
+          existing().memberUids.hasAll(incoming().memberUids) &&
+          incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+          !(uid in incoming().players) &&
+          incoming().players.diff(existing().players).affectedKeys().hasOnly([uid])
+        ) ||
+        // Action 3: Member sync (own player position/state, shared kills, AI mode, spawn broadcast)
+        (
+          uid in existing().memberUids &&
+          diffKeys.hasOnly(['players', 'sharedKills', 'aiMode', 'latestSpawn', 'updatedAt']) &&
+          (!('players' in diffKeys) || (
+            uid in incoming().players &&
+            incoming().players.diff(existing().players).affectedKeys().hasOnly([uid]) &&
+            isValidRoomPlayerEntry(incoming().players[uid])
+          )) &&
+          (!('latestSpawn' in diffKeys) || incoming().latestSpawn.byUid == uid)
+        ) ||
+        // Action 4: Host closes room
+        (
+          uid == existing().hostUserId &&
+          incoming().roomStatus == 'closed' &&
+          diffKeys.hasOnly(['roomStatus', 'updatedAt'])
+        )
+      );
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if isSignedIn() && resource.data.publicRoom == true && resource.data.roomStatus == 'open';
+
+      allow create: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       incoming().roomCode == roomId &&
+                       incoming().hostUserId == request.auth.uid &&
+                       incoming().roomStatus == 'open' &&
+                       incoming().memberUids is list &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().memberUids[0] == request.auth.uid &&
+                       incoming().players is map &&
+                       incoming().players.keys().hasOnly([request.auth.uid]) &&
+                       incoming().players.size() == 1 &&
+                       isValidRoomPlayerEntry(incoming().players[request.auth.uid]) &&
+                       incoming().keys().hasAll([
+                         'roomCode', 'hostUserId', 'hostName', 'publicRoom',
+                         'roomStatus', 'aiMode', 'sharedKills', 'memberUids',
+                         'players', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'roomCode', 'hostUserId', 'hostName', 'publicRoom',
+                         'roomStatus', 'aiMode', 'sharedKills', 'memberUids',
+                         'players', 'latestSpawn', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidMultiplayerRoom(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       existing().roomStatus == 'open' &&
+                       isValidMultiplayerRoom(incoming()) &&
+                       incoming().roomCode == existing().roomCode &&
+                       incoming().hostUserId == existing().hostUserId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       canUpdateRoom(incoming().diff(existing()).affectedKeys());
+
+      allow delete: if isSignedIn() && isValidId(roomId) && existing().hostUserId == request.auth.uid;
     }
   }
 }

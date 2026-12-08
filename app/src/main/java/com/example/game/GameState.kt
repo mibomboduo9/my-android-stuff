@@ -2,20 +2,17 @@ package com.example.game
 
 import com.example.data.EnemyType
 import com.example.data.InjuryStatus
-import com.example.data.StageConfig
 import com.example.data.WeaponType
 
-enum class ScreenDestination {
-    HUB,
-    SHOP,
-    ARENA
+enum class WorldAiMode(val label: String) {
+    CHAOS_FFA("CHAOS FFA"),
+    HOSTILE("HOSTILE"),
+    FREE_ROAM("FREE ROAM")
 }
 
-enum class BattleOutcome {
-    ACTIVE,
-    PAUSED,
-    VICTORY,
-    DEFEAT
+enum class WorldTimeOfDay(val label: String) {
+    DAY_PARK("DAY PLAZA"),
+    DUSK_PLAZA("DUSK PLAZA")
 }
 
 data class ActiveEnemy(
@@ -23,15 +20,20 @@ data class ActiveEnemy(
     val type: EnemyType,
     val x: Float,
     val y: Float,
+    val vx: Float = 0f,
+    val vy: Float = 0f,
+    val wanderDirX: Float = 1f,
+    val wanderDirY: Float = 0f,
+    val wanderTimer: Float = 1.5f,
+    val attackCooldown: Float = 0f,
+    val provoked: Boolean = false,
     val maxHp: Int,
     val currentHp: Int,
-    val speedPerSec: Float,
     val animPhase: Float,
     val hitFlashTimer: Float = 0f,
-    val knockbackVelocityX: Float = 0f,
     val statusPopupTimer: Float = 0f,
-    val lastDamageTaken: Int = 0,
     val bloodMarkCount: Int = 0,
+    val isGrabbed: Boolean = false,
     val isDying: Boolean = false,
     val deathTimer: Float = 0f
 ) {
@@ -47,12 +49,24 @@ data class ActiveEnemy(
         }
 }
 
+data class RemotePlayerSnapshot(
+    val uid: String,
+    val name: String,
+    val x: Float,
+    val y: Float,
+    val facingAngle: Float,
+    val tool: WeaponType,
+    val hp: Int,
+    val sessionKills: Int,
+    val animPhase: Float = 0f
+)
+
 data class BloodParticle(
     val x: Float,
     val y: Float,
     val vx: Float,
     val vy: Float,
-    val radiusDp: Float,
+    val radius: Float,
     val life: Float,
     val maxLife: Float,
     val isDarkDrop: Boolean
@@ -61,7 +75,7 @@ data class BloodParticle(
 data class GroundBloodDecal(
     val x: Float,
     val y: Float,
-    val radiusDp: Float,
+    val radius: Float,
     val stretchX: Float,
     val life: Float,
     val maxLife: Float
@@ -77,51 +91,85 @@ data class FloatingDamageText(
     val maxLife: Float
 )
 
-data class ShotTracer(
-    val startX: Float,
-    val startY: Float,
-    val endX: Float,
-    val endY: Float,
+data class MeleeSlashEffect(
+    val x: Float,
+    val y: Float,
+    val angleRad: Float,
+    val radius: Float,
+    val arcDegrees: Float,
     val weapon: WeaponType,
     val life: Float,
     val maxLife: Float
 )
 
-data class StageSessionStats(
-    val stageKills: Int = 0,
-    val coinsEarned: Int = 0,
+data class WorldBomb(
+    val id: Long,
+    val x: Float,
+    val y: Float,
+    val fuseRemaining: Float,
+    val maxFuse: Float,
+    val damage: Int,
+    val blastRadius: Float
+)
+
+data class WorldProp(
+    val x: Float,
+    val y: Float,
+    val kind: PropKind
+)
+
+enum class PropKind {
+    BENCH,
+    CRATE,
+    LAMP,
+    FOUNTAIN_PILLAR
+}
+
+data class SandboxSessionStats(
+    val sessionKills: Int = 0,
+    val sessionCoins: Int = 0,
     val maxCombo: Int = 0,
     val killsWin95: Int = 0,
     val killsWinXp: Int = 0,
     val killsWin7: Int = 0,
     val killsWin11: Int = 0,
     val killsStickman: Int = 0,
-    val killsBoss: Int = 0,
-    val starsEarned: Int = 0
+    val killsBoss: Int = 0
 )
 
-data class ArenaUiState(
-    val stage: StageConfig,
-    val outcome: BattleOutcome = BattleOutcome.ACTIVE,
+data class SandboxWorldState(
+    val worldWidth: Float = 3200f,
+    val worldHeight: Float = 1100f,
+    val walkableMinY: Float = 370f,
+    val playerX: Float = 1600f,
+    val playerY: Float = 720f,
+    val playerVx: Float = 0f,
+    val playerVy: Float = 0f,
+    val playerFacingAngle: Float = 0f,
+    val playerAnimPhase: Float = 0f,
+    val playerHp: Int = 100,
+    val playerMaxHp: Int = 100,
+    val dashCooldown: Float = 0f,
+    val dashActiveTimer: Float = 0f,
+    val equippedTool: WeaponType = WeaponType.PISTOL,
+    val grabbedEnemyId: Long? = null,
+    val aiMode: WorldAiMode = WorldAiMode.CHAOS_FFA,
+    val timeOfDay: WorldTimeOfDay = WorldTimeOfDay.DAY_PARK,
+    val autoPopulate: Boolean = true,
     val enemies: List<ActiveEnemy> = emptyList(),
+    val remotePlayers: List<RemotePlayerSnapshot> = emptyList(),
+    val props: List<WorldProp> = emptyList(),
+    val bombs: List<WorldBomb> = emptyList(),
     val bloodParticles: List<BloodParticle> = emptyList(),
     val groundDecals: List<GroundBloodDecal> = emptyList(),
     val damageTexts: List<FloatingDamageText> = emptyList(),
-    val tracers: List<ShotTracer> = emptyList(),
-    val aimX: Float = 0.62f,
-    val aimY: Float = 0.56f,
-    val isFiring: Boolean = false,
-    val equippedWeapon: WeaponType = WeaponType.PISTOL,
-    val ammoInMag: Int = 12,
-    val maxMagSize: Int = 12,
-    val isReloading: Boolean = false,
-    val reloadProgress: Float = 0f,
-    val defenseHp: Int = 100,
-    val maxDefenseHp: Int = 100,
+    val slashEffects: List<MeleeSlashEffect> = emptyList(),
     val comboCount: Int = 0,
     val comboTimer: Float = 0f,
     val screenShake: Float = 0f,
-    val muzzleFlashTimer: Float = 0f,
-    val bossSpawned: Boolean = false,
-    val sessionStats: StageSessionStats = StageSessionStats()
-)
+    val isPaused: Boolean = false,
+    val sessionStats: SandboxSessionStats = SandboxSessionStats()
+) {
+    val currentZoneName: String
+        get() = "UNIFIED PARK PLAZA"
+}
